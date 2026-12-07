@@ -1,5 +1,7 @@
 # Gemini 4 Live verification plan
 
+For the incremental upgrade, use the existing fake-Gemini harness and accelerated narration cases. Exercise committed scheduler effects, false success suppression, destination and recipient mismatches, scoped task controls, stale recall, virtual-clock interruption and checkpoint restoration. Keep real-provider verification to short turns in a disposable profile. The long recordings described further down belong to the earlier audit.
+
 The audit follows the acceptance criteria in the backend-only Gemini Live specification. The fixture launches the actual OpenMausBot harness with a temporary profile, a loopback Gemini token server, and the repository’s fake Claude driver. A filesystem signal controls when that driver may finish. The renderer uses the production Gemini adapter and relay with deterministic provider sockets. Audio graph tests use the real capture and playback adapter with mock Web Audio and media-device objects.
 
 The checkout is an extracted source tree. Compare it against the pre-implementation copy with `git diff --no-index`. Compare component and locale sources, assets, desktop shell code, and entry HTML separately. Use existing call and composer component tests for rendered interaction coverage. Keep the live desktop workspace and its credential store separate from automated fixtures.

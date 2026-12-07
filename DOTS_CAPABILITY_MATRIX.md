@@ -1,5 +1,13 @@
 # Dots capability matrix
 
+| Incremental cases | Current implementation | Branch verification scope |
+| --- | --- | --- |
+| E05, C04, C10, T02, T09, P01 | External effects have separate receipts. Exact-path gates, scheduling read-back and native mail receipts are available. | Synthetic wrong-path and junction denial, forged-reply suppression, persisted reminder read-back and synthetic SMTP acceptance. Calendar, arbitrary MCP and unconfined engine effects remain unqualified. |
+| V04, V05 | Incomplete phrases receive a short extra dispatch window and provider start activity fences queued playback. | Fake PCM and provider signals. Physical noise, whisper and echo require a device retest. |
+| A06–A08, P08–P10 | Current scoped work and app-managed workers can be addressed. Supported active root steering and selective cancellation reuse the engine or coordinator. | Existing gated concurrency and recovery fixtures, with partial native controls. Engine-internal worker addressing and generic pause/resume remain open. |
+| M06, M08–M10 | The native recall tool is bounded to visible previous conversations and authorized memory. | Scope and provenance checks. A fresh real-phone multi-thread deletion and recall qualification remains open. |
+| S01–S10, S13 | Tighter playback timing, repeat detection, explicit restart recovery and bounded relay replay tracking. | Accelerated controller and playback fixtures. Historical captures below retain their original results. |
+
 OpenAI describes Dots as a cloud-based agent with its own computer and browser, relevant memory, connected tools, voice and messaging, background workers and ongoing responsibilities. The comparison uses public documentation and does not assume undocumented Dots performance, duration or worker-count guarantees. [OpenAI introduction](https://openai.com/index/introducing-dots/) · [Meet dots](https://learn.chatgpt.com/docs/dots) · [OpenAI availability and limits](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot)
 
 | Status | Audit meaning |

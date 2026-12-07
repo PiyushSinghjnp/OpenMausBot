@@ -66,7 +66,7 @@ test("already there is done; a folder no longer lent with editing keeps the chan
 test("the live write's rules hold: never .git, never through a link, never a damaged download", async (t) => {
   const s = setup(t);
   mkdirSync(join(s.dir, "outside"));
-  symlinkSync(join(s.dir, "outside"), join(s.root, "link"));
+  symlinkSync(join(s.dir, "outside"), join(s.root, "link"), process.platform === "win32" ? "junction" : "dir");
   s.cloud.stage("pc-1", ".git/hooks/pre-commit", "#!/bin/sh");
   s.cloud.stage("pc-1", "link/x.md", "through a link");
   const damaged = s.cloud.stage("pc-1", "plan.md", "v2", sha("the plan"));

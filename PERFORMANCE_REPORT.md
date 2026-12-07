@@ -1,5 +1,27 @@
 # Gemini 4 Live performance report
 
+## Incremental fixture measurements
+
+The deterministic PCM fixture injected 20 ordinary turns and 20 while compute work was blocked. Values are elapsed milliseconds and P95 uses nearest rank. This is the local adapter and harness, with no physical audio or provider inference latency. Baseline values come from the prior parity fixture and are rounded there. The two runs were not tightly controlled across host load.
+
+| Metric | Reviewed baseline median / P95 | Branch median / P95 | Branch samples |
+| --- | ---: | ---: | ---: |
+| Idle conversation PCM dispatch | 0 / 0 | 0.12 / 0.25 | 20 |
+| PCM dispatch while compute is blocked | 0 / 0 | 0.12 / 0.19 | 20 |
+| Interruption to simulated silence | 0 / 1 | 0.03 / 0.36 | 13 |
+| Startup | 15 / 27 | 28.17 / 88.81 | 7 |
+| Delegation receipt | 475 / 480 | 484.73 / 619.10 | 5 |
+| Agent completion to chat observation | 27 / 32 | 183 / 211 | 2 |
+| Agent completion to simulated spoken update | 38 / 38 | 230 / 230 | 1 |
+
+The blocked agent did not delay the injected conversation. The harness recorded about 1.11 seconds of process CPU over 19.61 seconds, with roughly 68.2 MB RSS at the start and 58.9 MB at the end. Startup and completion tails were higher in this run. The completion sample is too small to establish a regression or improvement. No new real extended narration capture was made. The historical 9.81-second story gap includes provider and application time, so it cannot be attributed to the client timer. [Existing fixture baseline](PERFORMANCE_BENCHMARK.md)
+
+## Actual short provider checks
+
+The disposable Windows desktop used the configured Google credential and `models/gemini-4-live`. With default automatic VAD, setup took 4.41 seconds in one call. Four clean recorded-input turns reached first captured audio at 462, 680, 813 and 961 ms after the prompt ended. The hesitation and following quiet-input cases produced audio before their prompts ended, so those cases have no valid ordinary response-latency sample. Provider audio was captured in the renderer. Physical output and microphone acoustics were not measured.
+
+The four-turn comparison used Google's lower end-of-speech sensitivity. The short Lisbon reply took 890 ms versus 680 ms on default. The caller's self-correction eventually produced Canberra, after the provider had already produced Vienna for the opening question. The subsequent fast-input case was also incomplete. The branch keeps the default provider setting. [Case results](TEST_RESULTS.md)
+
 The source and verification commands linked below reproduce the fixtures. Machine-specific test logs and raw samples were kept with the local audit.
 
 The first sections record the original dual-agent audit. The [continuous narration measurements](#continuous-narration-measurements) cover the new controller and playback accounting.

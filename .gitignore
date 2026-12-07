@@ -43,4 +43,7 @@ deploy/.update/
 deploy/podman/.env
 deploy/podman/.env.*
 !deploy/podman/.env.example
-/.env
+# Local settings may contain permanent provider credentials on any host.
+.env
+.env.*
+!.env.example

@@ -1,5 +1,7 @@
 # Implementation roadmap
 
+The incremental branch covers scheduling receipts, scoped voice operations, selected-engine parent steering, app-managed work visibility and cancellation, bounded native memory recall and durable narration recovery. Use the [incremental report](NEXT_IMPLEMENTATION_REPORT.md) for the verification status. The historical roadmap below describes the original audit acceptance targets. This upgrade uses virtual clocks for long narration and short provider checks for live audio.
+
 | Priority | Deliverable | Acceptance criteria |
 | --- | --- | --- |
 | 1 | Qualify the current Gemini transport | Capture 30 paraphrased short turns with end-of-speech, first audible PCM and valid stop timestamps. Reproduce missed endpoints with full VAD events before changing detector thresholds. Verify the same workload with and without a deliberately blocked worker. |

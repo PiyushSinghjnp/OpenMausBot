@@ -1,5 +1,7 @@
 # Proactive agent audit
 
+The development branch emits a check-back receipt only after the pending record is read back. The receipt carries the scheduler's ID, due time and timezone. An identical retry for a pending voice check-back reuses the record. Cancel checks the result, and a voice request to cancel all must explicitly authorize that scope. Existing schedule, app-event and webhook tool routes publish bounded receipts after supported read-back. The existing host and scheduler still determine when and where work runs. [Incremental verification](NEXT_IMPLEMENTATION_REPORT.md)
+
 Evidence paths outside this repository identify artifacts kept in the local audit workspace. The reports record the results and procedures.
 
 The installed desktop baseline refused the spoken Copper Lantern reminder without calling the delegate tool. The native Gemini instructions now route reminders, schedules and routine changes to the selected chat agent. In the patched desktop call the voice model delegated and spoke the agent's claim that a new reminder was active. A direct read-back found no matching check-back, no routine with its claimed ID, and no run. Voice routing is verified. Reliable scheduling confirmation remains a failed acceptance case. Baseline voice trace (`../.dots-audit/evidence/continuity-P01.json`) · Patched live trace (`../.dots-audit/evidence/patched-P01-r.json`) · Exact automation ID read-back (`../.dots-audit/evidence/reminder-verification.json`) · [Existing tool catalog](server/drivers/agents-catalog.ts)

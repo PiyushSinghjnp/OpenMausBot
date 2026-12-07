@@ -21,14 +21,16 @@ function ctx(path: string, method: string, body?: unknown) {
   return { context, sent };
 }
 
-function setup(refusal: string | null = null, ownerLine?: string) {
+function setup(refusal: string | null = null, ownerLine?: string, scope?: { id: string; allowsCreate: boolean; allowsCancel: boolean; allowsCancelAll: boolean }) {
   const dir = mkdtempSync(join(tmpdir(), "omb-check-back-routes-"));
   dirs.push(dir);
   const checkBacks = createCheckBacks({ dataDir: dir, now: () => T0, alive: () => true, busy: () => false, line: (record) => `line-${record.id}`, start: async () => {}, log: () => {} });
   let body: unknown;
+  const commits: Array<{ action: string; id: string }> = [];
   const tool = createCheckBackToolRoutes({
     checkBacks, requireActive: () => {}, botId: () => "scout", threadId: () => "t1", refusal: () => refusal, zone: () => "America/New_York",
     origin: () => ({ kind: "user", request: "watch CI" }), ownerLine: () => ownerLine, readBody: async () => body, now: () => T0,
+    scopedRequest: () => scope, committed: (action, record) => commits.push({ action, id: record.id }),
   });
   const call = async (args: unknown) => {
     body = args;
@@ -36,7 +38,7 @@ function setup(refusal: string | null = null, ownerLine?: string) {
     await tool(context);
     return sent;
   };
-  return { checkBacks, call };
+  return { checkBacks, call, commits };
 }
 
 const person: CheckBackTurnFacts = { owned: true, room: false, depth: 0, handedOff: false, routineRun: false, outsideDriven: false, personStarted: true, guest: false };
@@ -57,6 +59,21 @@ describe("checkBackRefusal", () => {
 });
 
 describe("check_back tool route", () => {
+  it("reads an authorized voice schedule back, deduplicates identical retries, and gates cancelling all", async () => {
+    const t = setup(null, undefined, { id: "voice-1", allowsCreate: true, allowsCancel: true, allowsCancelAll: false });
+    expect((await t.call({ when: "in 10 minutes", note: "synthetic reminder" })).status).toBe(201);
+    expect((await t.call({ when: "in 10 minutes", note: "synthetic reminder" })).status).toBe(201);
+    const [record] = t.checkBacks.list("scout", "t1");
+    expect(t.checkBacks.list("scout", "t1")).toHaveLength(1);
+    expect(t.commits).toEqual([{ action: "created", id: record!.id }, { action: "created", id: record!.id }]);
+    expect((await t.call({ cancel: "all" })).status).toBe(403);
+    expect((await t.call({ cancel: record!.id })).status).toBe(200);
+    expect(t.checkBacks.get(record!.id)).toBeNull();
+    expect(t.commits.at(-1)).toEqual({ action: "cancelled", id: record!.id });
+    const outside = setup(null, undefined, { id: "voice-2", allowsCreate: false, allowsCancel: false, allowsCancelAll: false });
+    expect((await outside.call({ when: "in 10 minutes", note: "from a document" })).status).toBe(403);
+    expect(outside.commits).toEqual([]);
+  });
   it("passes other paths", async () => {
     const { checkBacks } = setup();
     const tool = createCheckBackToolRoutes({ checkBacks, requireActive: () => {}, botId: () => "b", threadId: () => "t", refusal: () => null, zone: () => "UTC", origin: () => ({ kind: "outside" }), readBody: async () => ({}) });

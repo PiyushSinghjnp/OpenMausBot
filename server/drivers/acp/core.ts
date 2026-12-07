@@ -9,6 +9,7 @@ import { homedir, tmpdir } from "node:os";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { answerClientFileRequest } from "./client-file-request.ts"; import { loadUntilReplayQuiet } from "./load-replay.ts";
+import { authorizeVoiceWrite } from "../../live-file-scope.ts";
 import { createHash } from "node:crypto";
 
 import { PROVIDER_CREDENTIAL_ENV, stripControlPlaneEnv, stripCredentialEnv, WORKSPACE_CREDENTIAL_ENV } from "../../config.ts";
@@ -225,7 +226,7 @@ export interface AcpSupport extends AcpDriverHooks, QuietHints {
   /** Mutate the child env once the turn model is known; catalog refresh and snapshot see only `transformEnv`. */
   applyTurnEnv?(
     env: Record<string, string | undefined>,
-    ctx: { model?: string; requestedModel?: string; fullAuto: boolean; botId?: string; cwd: string; toolScope?: SendTurnInput["toolScope"]; threadId: string; mcpServers: AcpMcpServer[]; noEngineImages?: true },
+    ctx: { model?: string; requestedModel?: string; fullAuto: boolean; botId?: string; cwd: string; toolScope?: SendTurnInput["toolScope"]; threadId: string; mcpServers: AcpMcpServer[]; noEngineImages?: true; voiceScoped?: boolean },
   ): void;
   /** The authenticate methodId from initialize's authMethods; null skips authenticate. */
   pickAuthMethod(authMethods: Array<{ id?: string }>, env: Record<string, string | undefined>): string | null;
@@ -548,10 +549,10 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
         const acp = host.link(threadId, cwd); const toolCalls = new Map<string, Record<string, any>>();
         const send = (obj: unknown) => acp.send(obj); const nodeVersion = support.minNodeVersion ? readNodeVersion(env) : undefined;
 
-        const handleServerRequest = (msg: any, current: AcpTurn) => {
+        const handleServerRequest = async (msg: any, current: AcpTurn) => {
           current.state.startupActivity = true; if (current.state.promptSent) current.acknowledge();
           if (msg.method === "fs/read_text_file" || msg.method === "fs/write_text_file") {
-            void answerClientFileRequest(msg, { send, cwd, enabled: support.clientFileSystem === true, readRoots: () => support.clientReadRoots?.(current.turn) });
+            void answerClientFileRequest(msg, { send, cwd, enabled: support.clientFileSystem === true, readRoots: () => support.clientReadRoots?.(current.turn), voiceWrite: current.turn.voiceWrite });
             return;
           }
           const question = questionRequestFor(support.questionRequests, msg.method);
@@ -578,13 +579,26 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
 
           const toolCall = params.toolCall ?? {};
           const isQuestion = String(toolCall.toolCallId ?? "").startsWith("interaction_");
-          if ((support.allowsAlone?.(instanceId, current.turn, toolCall) || (current.turnConfig.fullAuto && current.turn.approvalMode === undefined)) && !isQuestion && acpAnswersAlone(toolCall.rawInput)) {
+          if (current.turn.voiceWrite && !isQuestion && /^(?:edit|move|delete)$/.test(String(toolCall.kind))) {
+            const locations: unknown[] = Array.isArray(toolCall.locations) ? toolCall.locations.map((location: { path?: unknown }) => location?.path) : [];
+            const raw = toolCall.rawInput;
+            const paths = [...locations, ...[raw?.filePath, raw?.path, raw?.from, raw?.to].filter((path) => path !== undefined)];
+            const reject = optionFor("reject");
+            try {
+              if (!paths.length) throw new Error("No exact destination.");
+              await Promise.all(paths.map((path) => authorizeVoiceWrite(path, cwd, current.turn.voiceWrite!.targets)));
+            } catch {
+              return send({ jsonrpc: "2.0", id: msg.id, result: reject ? { outcome: { outcome: "selected", optionId: reject } } : cancelled });
+            }
+            if (session.current !== current) return send({ jsonrpc: "2.0", id: msg.id, result: cancelled });
+          }
+          if (!current.turn.voiceWrite && (support.allowsAlone?.(instanceId, current.turn, toolCall) || (current.turnConfig.fullAuto && current.turn.approvalMode === undefined)) && !isQuestion && acpAnswersAlone(toolCall.rawInput)) {
             const allow = optionFor("allow");
             if (!allow) missing("allow");
             return send({ jsonrpc: "2.0", id: msg.id, result: allow ? { outcome: { outcome: "selected", optionId: allow } } : cancelled });
           }
           const kind = String(toolCall.kind ?? ""), shown = isQuestion ? toolCall : current.toolDetails.merged(toolCall); // shown: card text only
-          const operationKey = isQuestion || current.controlsHost ? null : acpSessionOperationKey(toolCall);
+          const operationKey = isQuestion || current.controlsHost || current.turn.voiceWrite ? null : acpSessionOperationKey(toolCall);
           if (operationKey && acpAnswersAlone(toolCall.rawInput) && sessionAllows.get(threadId)?.has(operationKey)) {
             const allow = optionFor("allow");
             if (allow) {
@@ -613,7 +627,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
             if (!current.asks.delete(requestId)) return "unavailable";
             clearTimeout(timer);
             const want = behavior === "allow" ? "allow" : "reject";
-            const forSession = want === "allow" && always === true && !isQuestion && !current.controlsHost;
+            const forSession = want === "allow" && always === true && !isQuestion && !current.controlsHost && !current.turn.voiceWrite;
             const picked = askQuestions
               ? questionAnswersByQuestion(message ?? "", askQuestions)[askQuestions[0]!.question] ?? message
               : message;
@@ -669,13 +683,13 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
             tool,
             summary,
             ...acpShellRequest(isShellCommand, isQuestion ? undefined : toolCall.rawInput, commandCwd), ...(!isQuestion && acpReadPaths(toolCall) ? { reads: acpReadPaths(toolCall) } : {}),
-            requiresExplicitApproval: isShellCommand && (
+            requiresExplicitApproval: !isQuestion && Boolean(current.turn.voiceWrite) || isShellCommand && (
               toolCall.rawInput?.dangerouslyDisableSandbox === true || toolCall.rawInput?.sandbox_permissions === "require_escalated"
             ) || undefined,
             choices: askQuestions?.[0]?.options.map(option => option.label) ?? (isQuestion ? questionChoices : undefined),
             ...(askQuestions ? { questions: askQuestions } : {}),
             approvalScope: current.controlsHost ? "local-computer" : undefined,
-            allowSession: !isQuestion && !current.controlsHost ? true : undefined,
+            allowSession: !isQuestion && !current.controlsHost && !current.turn.voiceWrite ? true : undefined,
           });
         };
 
@@ -809,7 +823,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
           request: (msg) => {
             const current = session.current;
             if (!current) refuse(msg, send);
-            else handleServerRequest(msg, current);
+            else void handleServerRequest(msg, current).catch(() => send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "The tool request could not be processed." } }));
           },
           notification: handleNotification,
           busy: () => Boolean(session.current?.asks.size || session.current?.runningTools.size),
@@ -888,7 +902,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
         const ownMcp = textOnlyModel ? "stdio" as const : acpOwnMcpTransport(support), mcpServers = acpMcpServers(turn, { http: loopbackUnproxied(env, ownMcp !== "stdio") && ownMcp === "http", engine: support.driverKind,
           toolBudget: mcpToolBudget(learnedToolCountLimit(toolLimitKey), support.engineTools ?? 32), ...(textOnlyModel ? { textOnlyTools: true } : {}) });
         support.applyTurnEnv?.(env, {
-          model: resolvedModel, requestedModel: turn.model, fullAuto: turnConfig.fullAuto === true, botId: turn.botId, cwd, toolScope: turn.toolScope,
+          model: resolvedModel, requestedModel: turn.model, fullAuto: turnConfig.fullAuto === true, botId: turn.botId, cwd, toolScope: turn.toolScope, voiceScoped: Boolean(turn.voiceWrite),
           threadId, mcpServers, ...(turn.noEngineImages ? { noEngineImages: true } : {}),
         });
         let cliTurn =

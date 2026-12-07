@@ -763,8 +763,14 @@ const support = (
       env.OPENCODE_DISABLE_CLAUDE_CODE_PROMPT = "1";
     },
     spawnFingerprint: (env, config) => openCodeSpawnFingerprint(env, config.cli),
-    applyTurnEnv: (env, { fullAuto, botId, cwd }) => {
+    applyTurnEnv: (env, { fullAuto, botId, cwd, voiceScoped }) => {
       if (openMausOwnsWorkingFolder(cwd)) env.OPENCODE_DISABLE_PROJECT_CONFIG = "1";
+      if (voiceScoped) {
+        allowOwnedDirectories(env, botId, cwd);
+        const policy = JSON.parse(env.OPENCODE_PERMISSION ?? "{}") as Record<string, unknown>;
+        env.OPENCODE_PERMISSION = JSON.stringify({ ...policy, external_directory: "deny", edit: "ask", bash: "ask" });
+        return;
+      }
       if (!fullAuto) {
         allowOwnedDirectories(env, botId, cwd);
         return;

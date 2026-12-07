@@ -249,7 +249,7 @@ import type { DataContext } from "./data-context.ts";
 import { promptWithDataContext } from "../shared/data-context.ts";
 import { admit, roomTurnHolds } from "./admission.ts";
 import {
-  drainSteeredMessages,
+  cancelSteeredMessage, queuedSteerSender, drainSteeredMessages,
   hasQueuedPersonMessage, hasQueuedSteeredMessages,
   isSteeredMessageQueued,
   onSteeredQueueChange,
@@ -462,7 +462,10 @@ import { asSchedule, RoutineRequestService } from "./routine-requests.ts"; impor
 import { activeRoutinesContext } from "./active-routines-context.ts";
 import { createRefusedHandoffs } from "./host/refused-handoffs.ts"; import { createRefusedLending } from "./host/refused-lending.ts"; import { automationContextText, createAutomationReports, newestAutomationLines, routineRunNeedsReview } from "./automation-reports.ts"; import { createAutomationDestinations } from "./automation-destinations.ts"; import { createTeamRoutines } from "./host/team-routines.ts"; import { botOwner } from "../shared/bot-owner.ts"; import { forgetMember } from "./bot-owners.ts"; import { createProactive } from "./host/proactive.ts"; import { createFirstHourHooks, startFirstHour, welcomeDonePatch } from "./host/first-hour-host.ts"; import { greetingMessage } from "./host/first-hour.ts"; import { READ_AND_DRAFT_PARTS, READ_AND_DRAFT_REFUSAL, READ_AND_DRAFT_TOOLS, recordsAnswer } from "./read-and-draft.ts"; import { createPresenceRoutes } from "./routes/presence.ts"; import { needsYouNow } from "./today.ts"; import { createTeamPresenceHost } from "./host/team-presence-host.ts";
 import { engineLabel, LimitResetClock, nearLimitNote } from "./limit-resets.ts"; import { loadPlanUsage, planAccountsFromInstances } from "./plan-usage.ts"; import { LimitFailovers, limitBackupAllowed } from "./limit-failover.ts"; import { createLimitResetRoutes, type LimitResetRouteDeps } from "./routes/limit-resets.ts"; import { continueAfterLimitEnabled, createContinueAfterLimit } from "./host/continue-after-limit.ts";
-import { parseTriggerRequest, triggerTarget } from "./trigger-tools.ts"; import { WebhookRequestError, WebhookRequestService } from "./webhook-requests.ts"; import { createAppTriggerHost } from "./app-trigger-host.ts";
+import { createLiveExecutionReceipts, type LiveExecutionEffect, type LiveReceiptScope } from "./live-execution-receipts.ts";
+import { createLiveNarrationCheckpoints } from "./live-narration-checkpoints.ts";
+import { spokenPaths, voiceDestinationRefusal } from "./live-file-scope.ts";
+import { agentRoutine, parseTriggerRequest, triggerTarget } from "./trigger-tools.ts"; import { WebhookRequestError, WebhookRequestService } from "./webhook-requests.ts"; import { createAppTriggerHost } from "./app-trigger-host.ts";
 import { appliesNow, directApply, ownSkillWriteApplies, UNDO_STALE, type DirectApply } from "./direct-apply.ts";
 import { createTeamMemoryRequests } from "./team-memory-requests.ts";
 import { createAgentCard } from "./chat-widgets.ts";
@@ -4029,7 +4032,11 @@ const handedLines: HandedLineDeps | undefined = CLOUD_TEAM ? undefined : { store
         followupEndedRoots.set(node.id, followup === "pending" ? "turn interrupted — OpenMausBot restarted" : undefined);
         return [followup === "pending" ? "queued follow-up waiting" : "queued follow-up dispatched"];
       }
-      return outwardActions(turnRows(node));
+      const rows = turnRows(node);
+      const request = !node.parentId && !node.groupId ? store.activePath(node.threadId).findLast((row) =>
+        row.role === "user" && !row.voiceTurn && row.at <= (node.startedAt ?? node.createdAt)) : undefined;
+      if (nativeVoiceSource(node.threadId, request)) return ["voice request may have already acted; verify the outcome before starting a new request"];
+      return outwardActions(rows);
     },
     shareAnswer: createShareAnswer({ askedFrom: (node) => (node.parentId ? coordinator.node(node.parentId)?.threadId : undefined), audienceOf: teamHost.audienceOf, pinned: (botId, threadId) => store.taskByThread(botId, threadId)?.cwd, botFolder: (botId) => store.bot(botId)?.cwd, privateFolders: TASK_WORKSPACES_DIR }),
     joined: (node) => { store.appendMessage(node.threadId, { role: "bot", kind: "activity", tool: { name: `notice: ${serverLine(threadLanguage(node.threadId), "server.teammates.sameRequest")}`, ok: true } }); },
@@ -7158,7 +7165,7 @@ async function acceptDirectSend(
         });
         // A chosen wait (queue, or restart's Stop) is never cut short by person-first.
         const chose = busyAdmission.action === "queue" ? busyAdmission.chose : undefined;
-        if (busyAdmission.action === "steer" && instance?.adapter.steer) {
+        if (busyAdmission.action === "steer" && instance?.adapter.steer && !replyTo?.voiceTurn) {
           const prompt = withAttachmentContents((app?.context ?? "") + personPrompt(threadId, sender, promptWithReply(promptWithDataContext(steerInput.text, dataContext), replyTo, userNameFor(threadId), via === "call" ? callId : undefined)), !supportsWorkspaceFiles(instance.driverKind) || guestDrivenTurns.has(threadId));
           steered = await (steerInput.images.length > 0
             ? instance.adapter.steer(threadId, prompt, steerInput.images)
@@ -7784,6 +7791,9 @@ async function beginTurn(
           : null;
       const cwd = (linkLimited ? privateWorkspace : pinnedCwd) ?? undefined; // work from the far side: the thread's own scratch folder, never the person's
       const checkpointCwd = cwd && cwd !== privateWorkspace ? cwd : undefined;
+      const callSource = nativeVoiceSource(threadId, userMessage);
+      const voiceWrite = callSource ? { targets: spokenPaths(callSource.text ?? ""), verified: (path: string, toolCallId: string) =>
+        recordLiveEffect({ botId: bot.id, threadId, generation: dispatchClaimId }, { kind: "file", operation: "written", effectId: redactSecretsInText(path, bot.id).slice(0, 1_024), toolCallId: toolCallId.slice(0, 200) }) } : undefined;
       const dwebUrl = process.env.DWEB_URL?.trim();
       if (dwebUrl) integrations.dweb = { url: dwebUrl };
       let teamComputer = computerSkipped || proactive.fence.confines(threadId) || botApiThread(threadId) ? undefined : inheritedTeamComputer(bot);
@@ -8286,8 +8296,9 @@ async function beginTurn(
         text: withTurnClock(clock, withRecalled(recalled, (posted?.text ?? "") + attachmentsForBox(withAttachmentContents(dispatchContext.turnText, opensNoFiles), cwd, { botId: bot.id, threadId }) + shareNote.text + devsReports.note(threadId, Boolean(integrations.agents)) + (CLOUD_HOME ? idleReclaimNote(DATA_DIR, threadId) : "") + settingNudges.note(threadId, { tools: Boolean(integrations.agents) && personLine && !opts?.unattended, owner: phones.turnOwner({ botId: bot.id, threadId, generation: dispatchClaimId }) !== null && !cloudGuestDriven(threadId), model: `${instanceId}/${model}` }))),
         ...(recalled ? { recalled } : {}),
         images: dispatchContext.images, videos: dispatchContext.videos,
-        approvalMode: approvalModeForTurn(bot, commsDepth > 0, threadId),
-        approvalModeNow: () => liveApprovalMode(bot, threadId, commsDepth > 0),
+        ...(voiceWrite ? { voiceWrite } : {}),
+        approvalMode: voiceWrite ? "ask" : approvalModeForTurn(bot, commsDepth > 0, threadId),
+        approvalModeNow: () => voiceWrite ? "ask" : liveApprovalMode(bot, threadId, commsDepth > 0),
         toolScope, ...engineImages.turn(threadId, turnOrigin({ threadId, generation: dispatchClaimId }).kind === "user", bot.toolsOff),
         ...(guestConfined ? { guestConfined: true, confinedWhy: botApiThread(threadId) ? serverLine(threadLanguage(threadId), "server.botApi.confinedWhy") : confinedWhy(threadId) } : {}),
         model,
@@ -12272,18 +12283,79 @@ function liveCallTitle(botId: string, threadId: string, excerpt: string): Promis
   return gate.ok ? generateThreadTitle(gate.instance, excerpt, "call") : null;
 }
 const liveWiring = liveSessionWiring({ codex: () => localLiveCodex(cfg, DESKTOP_MANAGED && !CLOUD_HOME && !HOSTED_WORKSPACE), bot: liveBotFor, history: liveHistoryFor, voiceModels: liveVoiceModelsFor, cloudHome: Boolean(CLOUD_HOME), othersOnLoopback: adminActivityRecording, saveAgent: (agent) => { saveConfig({ live: agent }); Object.assign(cfg, loadConfig()); }, language: appLanguage, fishAgentLanguage: () => cfg.live?.fishAgentLanguage, historyLimits: () => cfg.live });
+const liveExecution = createLiveExecutionReceipts(DATA_DIR);
+function nativeVoiceSource(threadId: string, row: Message | undefined): Message | undefined {
+  if (!row?.callId || row.via !== "call" || !row.replyToId || row.sendId !== `voice-${row.callId}-${row.replyToId}`) return;
+  const source = store.activePath(threadId).find((line) => line.id === row.replyToId);
+  return source?.role === "user" && source.voiceTurn?.callId === row.callId && source.sender?.id === row.sender?.id ? source : undefined;
+}
+function nativeRequestAt(capability: Pick<InternalCapability, "botId" | "threadId" | "generation">): { row: Message; source: Message } | undefined {
+  const { botId, threadId, generation } = capability;
+  const owner = directRequestOwners.get(threadId);
+  if (!owner?.messageId || owner.stopped || !owner.generations.has(generation) || !store.taskByThread(botId, threadId)) return;
+  const row = store.activePath(threadId).find((line) => line.id === owner.messageId);
+  const source = nativeVoiceSource(threadId, row);
+  return row && source ? { row, source } : undefined;
+}
+function voiceScheduleScope(capability: InternalCapability) {
+  const native = nativeRequestAt(capability);
+  if (!native) return;
+  const text = (native.source.text ?? "").trim();
+  const negative = /\b(?:never|don['\u2019]?t|do not)\b|\u092E\u0924|\u0928\u0939\u0940\u0902/iu.test(text);
+  const setup = /(?:^|\b(?:please|can you|could you|would you)\s+)(?:remind|schedule|monitor|watch|check back|follow up|notify|ping me|let me know|tell me when|set up|create|start|change|update|resume|run)\b/iu;
+  const scheduleTerms = /\b(?:remind(?:er)?|schedule|routine|automation|monitor(?:ing)?|watch|check back|follow up|notify|ping me|let me know|tell me when|every|daily|weekly|tomorrow)\b/iu;
+  const timedRequest = /^(?:every|in|at|tomorrow|when|whenever)\b.{0,100}\b(?:remind me|let me know|notify me|check back|send me|summarize|review)\b/iu;
+  const cancel = /(?:^|\b(?:please|can you|could you|would you)\s+)(?:cancel|stop|remove|disable|delete|pause)\b/iu;
+  return { id: native.row.id,
+    allowsCreate: !negative && (setup.test(text) && scheduleTerms.test(text) || timedRequest.test(text) || /\u092F\u093E\u0926 \u0926\u093F\u0932\u093E/iu.test(text)),
+    allowsCancel: !negative && (cancel.test(text) || /\u092C\u0902\u0926 \u0915\u0930\u094B|\u0930\u0926\u094D\u0926 \u0915\u0930\u094B|\u0930\u094B\u0915\u094B/iu.test(text)),
+    allowsCancelAll: /\b(?:all|every)\b|\u0938\u092D\u0940|\u0938\u093E\u0930\u0947/iu.test(text),
+  };
+}
+function recordLiveEffect(capability: Pick<InternalCapability, "botId" | "threadId" | "generation">, effect: LiveExecutionEffect): void {
+  const { botId, threadId } = capability;
+  const native = nativeRequestAt(capability);
+  if (!native) return;
+  const scope: LiveReceiptScope = { botId, threadId, user: native.row.sender?.id ?? "local-owner", requestId: native.row.id };
+  try { liveExecution.record(scope, effect); }
+  catch { console.warn("Could not record a verified live execution effect."); }
+}
+function automationEffect(action: string): LiveExecutionEffect["operation"] | undefined {
+  switch (action) {
+    case "create": return "created";
+    case "update": return "changed";
+    case "pause": return "paused";
+    case "resume": return "resumed";
+    case "delete": return "cancelled";
+    default: return undefined;
+  }
+}
+function ownLiveRequest(auth: RequestAuth, threadId: string, taskId: string): Message | undefined {
+  const row = store.activePath(threadId).find((line) => line.id === taskId);
+  const person = auth.kind === "session" ? actorKey(auth) : undefined;
+  return row && row.sender?.id === person && nativeVoiceSource(threadId, row) ? row : undefined;
+}
+function liveWorkers(auth: RequestAuth, threadId: string, taskId?: string): HandoffView[] {
+  const owner = directRequestOwners.get(threadId);
+  if (!owner?.messageId || (taskId && taskId !== owner.messageId) || !ownLiveRequest(auth, threadId, owner.messageId)) return [];
+  const visible = visibleTo(viewerFor(auth));
+  const nodes = [...owner.generations].flatMap((rootId) => coordinator.children(rootId));
+  return nodes.filter((node) => node.parentId && !node.groupId && node.threadId !== threadId && visible.thread(node.threadId)).slice(-12);
+}
 const liveCalls = new LiveCallController({
   store,
   send: async ({ auth, botId, threadId, text, callId, sourceMessageId }) => {
     if (!liveSignedIn(auth)) throw new LiveCallSignedOutError();
     const source = sourceMessageId ? store.activePath(threadId).find((row) => row.id === sourceMessageId && row.role === "user" && row.voiceTurn?.callId === callId) : undefined;
     if (sourceMessageId && !source) throw new Error("The voice request is no longer in this conversation.");
+    if (source && (source.sender?.id !== (auth.kind === "session" ? actorKey(auth) : undefined) ||
+        !visibleTo(viewerFor(auth)).thread(threadId))) throw new Error("The caller no longer owns this request.");
     const runningRequest = directRequestOwners.get(threadId)?.messageId;
     const receipt = await acceptDirectSend({
       botId, threadId, text: source ? "Work on the linked voice request." : text,
       sendId: source ? `voice-${callId}-${source.id}` : phones.sendIdFor(auth),
       ...(source ? { replyTo: source } : {}),
-      sender: messageSender(auth),
+      sender: messageSender(auth) ?? (auth.kind === "session" ? { name: "User", id: actorKey(auth) } : undefined),
       trigger: usageTriggerFor(auth),
       via: "call",
       callId,
@@ -12297,12 +12369,87 @@ const liveCalls = new LiveCallController({
     if (!bot || !liveSignedIn(auth) || !store.taskByThread(botId, threadId)) return undefined;
     const row = store.appendMessage(threadId, {
       role, kind: "text", text, voiceTurn: { callId, segmentId },
-      ...(role === "user" ? { via: "call" as const, callId, sender: messageSender(auth) } : {}),
+      ...(role === "user" ? { via: "call" as const, callId, sender: messageSender(auth) ?? (auth.kind === "session" ? { name: "User", id: actorKey(auth) } : undefined) } : {}),
     });
     markTaskContextExternallyUpdated(bot, threadId);
     return row.id;
   },
   recentVoiceHistory: liveHistoryFor,
+  narrationCheckpoints: createLiveNarrationCheckpoints(DATA_DIR),
+  verifiedEffects: liveExecution.read,
+  scopedTasks: ({ auth, botId, threadId, taskId, workerId }) => {
+    if (!liveSignedIn(auth) || !store.taskByThread(botId, threadId) || !visibleTo(viewerFor(auth)).thread(threadId)) return;
+    const actor = auth.kind === "session" ? actorKey(auth) : undefined;
+    const { messages: lines } = store.messagesTail(threadId, 220);
+    const requests = lines.filter((line) => line.role === "user" && line.sender?.id === actor && (!taskId || taskId === line.id) &&
+      line.via === "call" && line.replyToId && line.sendId === `voice-${line.callId}-${line.replyToId}`).slice(-6);
+    const tasks = requests.map((line) => {
+      const terminal = lines.findLast((other) => other.requestMessageId === line.id && other.turnSucceeded !== undefined && !other.from);
+      const running = directRequestOwners.get(threadId)?.messageId === line.id;
+      const status = line.requestCancelled ? "cancelled" : terminal ? terminal.turnSucceeded ? "agent turn completed" : "agent turn failed"
+        : running ? (store.taskByThread(botId, threadId)?.activity === "waiting-on-you" ? "waiting for a response in chat" : "running") : "outcome uncertain";
+      return { taskId: line.id, status, effects: taskId ? liveExecution.read({ user: actor ?? "local-owner", botId, threadId, requestId: line.id }) : undefined };
+    });
+    const workers = liveWorkers(auth, threadId, taskId).filter((worker) => !workerId || worker.id === workerId).map((worker) => ({
+      workerId: worker.id, status: worker.status, name: store.bot(worker.botId)?.name, models: liveVoiceModelsFor(worker.botId, worker.threadId),
+    }));
+    return { tasks, workers };
+  },
+  cancelVoiceTask: async ({ auth, botId, threadId, taskId, workerId, queued }) => {
+    if (!liveSignedIn(auth) || !store.taskByThread(botId, threadId) || !visibleTo(viewerFor(auth)).thread(threadId)) return "The requested work is unavailable.";
+    const actor = runActor(auth);
+    if (queued && !workerId) {
+      const waiting = queuedSteerSender(botId, threadId, taskId);
+      if (!waiting || runOwners.removeRefusal(threadId, waiting.sender, actor)) return "That queued task is unavailable.";
+      return cancelSteeredMessage(botId, taskId, threadId) ? "That queued task was cancelled." : "The task left the queue. Check task status before retrying.";
+    }
+    if (runOwners.stopRefusal(threadId, actor) || !ownLiveRequest(auth, threadId, taskId)) return "The requested work is unavailable.";
+    if (workerId) {
+      if (!liveWorkers(auth, threadId, taskId).some((worker) => worker.id === workerId)) return "That worker is unavailable or is managed inside the engine.";
+      const result = coordinator.stopHandoff(workerId);
+      return result === "stopped" ? "The selected worker and its own dependent work were stopped." : "No running worker was stopped. Check its latest status.";
+    }
+    const current = directRequestOwners.get(threadId);
+    if (current?.messageId !== taskId || current.stopped || !threadBusy(botId, threadId)) return "That request is no longer the active turn.";
+    await stopThreadForPerson(botId, threadId, messageSender(auth));
+    return directRequestOwners.get(threadId)?.messageId === taskId && !directRequestOwners.get(threadId)?.stopped
+      ? "A stop was requested. Check the chat for its outcome." : "The stop was recorded for that task.";
+  },
+  reviseVoiceTask: async ({ auth, botId, threadId, taskId, text }) => {
+    const owner = directRequestOwners.get(threadId);
+    const instance = runningTurnEngines.get(threadId);
+    if (!liveSignedIn(auth) || !visibleTo(viewerFor(auth)).thread(threadId) || !store.taskByThread(botId, threadId) ||
+        owner?.messageId !== taskId || owner.stopped || !ownLiveRequest(auth, threadId, taskId) || runOwners.stopRefusal(threadId, runActor(auth))) {
+      return "That request is no longer the caller's active turn.";
+    }
+    if (!instance?.adapter.capabilities.queueing || !instance.adapter.steer) return "This engine does not expose in-place revision.";
+    const result = await instance.adapter.steer(threadId, personPrompt(threadId, messageSender(auth), text)).catch(() => "indeterminate" as const);
+    if (directRequestOwners.get(threadId) !== owner || result === "indeterminate") return "Revision outcome is uncertain. Check the chat before retrying.";
+    return result === "steered" ? "The revised instructions were delivered to that running turn. Its permissions are unchanged." : "The running turn did not accept the revision.";
+  },
+  recallVoice: ({ auth, botId, threadId, terms }) => {
+    const visible = visibleTo(viewerFor(auth));
+    const bot = store.bot(botId);
+    if (!bot || bot.memoryEnabled === false || !liveSignedIn(auth) || !visible.thread(threadId) || !store.taskByThread(botId, threadId)) return [];
+    const readable = threadReadableFrom(threadId);
+    const threads = store.tasks(botId).filter((task) => task.threadId !== threadId && visible.thread(task.threadId) &&
+      readable(task.threadId) && outsideLineage.mayReach(task.threadId, threadId) && !proactive.fence.confines(task.threadId) && !botApiThread(task.threadId))
+      .sort((a, b) => (b.updatedAt ?? b.createdAt) - (a.updatedAt ?? a.createdAt)).slice(0, 100).map((task) => task.threadId);
+    const excerpt = (text: string) => redactSecretsInText(text, botId).slice(0, 350);
+    const notes = teamHost.memoryIds(botId, threadId).slice(0, 4).flatMap((id) => searchMemoryFiles(id, terms, 4)).slice(0, 4)
+      .map((entry) => ({ ...entry, snippet: excerpt(entry.snippet) }));
+    const conversations = recallMessages(terms, threads, 4).map((hit) => ({
+      threadId: hit.threadId, messageId: hit.messageId, at: hit.at, role: hit.role, excerpt: excerpt(hit.snippet),
+    }));
+    return { notes, conversations };
+  },
+  voiceScopeRefusal: async ({ auth, botId, threadId, text }) => {
+    const task = store.taskByThread(botId, threadId);
+    const workspace = task?.cwd ?? store.bot(botId)?.cwd ?? workspaceDir(botId);
+    const allowed = Boolean(task && liveSignedIn(auth) && visibleTo(viewerFor(auth)).thread(threadId) &&
+      (auth.kind === "loopback" ? auth.trust !== "service" : auth.scopes.includes("admin")));
+    return voiceDestinationRefusal(text, workspace, allowed);
+  },
   voiceModels: liveVoiceModelsFor,
   respond: async (input) => {
     const result = await respondToCard({ ...input, via: "call" });
@@ -12311,7 +12458,7 @@ const liveCalls = new LiveCallController({
     return { ok: false, error: result.error };
   },
   queued: isSteeredMessageQueued, signedIn: liveSignedIn,
-  personKey: (auth) => messageSender(auth)?.id,
+  personKey: (auth) => auth.kind === "session" ? actorKey(auth) : undefined,
   activity: (botId, threadId) => {
     const task = store.taskByThread(botId, threadId);
     if (!task?.busy) return "idle";
@@ -12967,7 +13114,15 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         }) });
       }
       // The mail passwords stay here; the agent process holds only the turn's capability, and every call gets the live bot's verdict.
-      if (method === "POST" && path === EMAIL_INTERNAL_MCP_PATH) { return json(res, 200, { result: await emailHost.handle(await readInternalBody(), internalCapability, requireActiveInternalCapability, linkLimits.held(internalCapability.threadId)?.lines.appWriteRefusal, async (path) => readBotFile(turnFile(internalCapability, internalSender.id, await attachmentVmForTurn(internalCapability), path))) }); }
+      if (method === "POST" && path === EMAIL_INTERNAL_MCP_PATH) {
+        const body = await readInternalBody();
+        const fromVoice = nativeRequestAt(internalCapability);
+        return json(res, 200, { result: await emailHost.handle(body, internalCapability, requireActiveInternalCapability,
+          linkLimits.held(internalCapability.threadId)?.lines.appWriteRefusal, async (path) => readBotFile(turnFile(internalCapability, internalSender.id, await attachmentVmForTurn(internalCapability), path)),
+          fromVoice ? { request: fromVoice.source.text ?? "", committed: (effect) => recordLiveEffect(internalCapability, {
+            ...effect, kind: "email", effectId: redactSecretsInText(effect.effectId, internalCapability.botId).slice(0, 1_024), toolCallId: randomUUID(),
+          }) } : undefined) });
+      }
       if (method === "POST" && path === PHONE_INTERNAL_MCP_PATH) {
         const body = await readInternalBody(); await lendingMemory?.prime(internalCapability.botId); return json(res, 200, { result: await phones.handle(body, internalCapability, requireActiveInternalCapability) });
       }
@@ -13115,6 +13270,11 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         if (!owner) return json(res, 403, { error: "source conversation does not belong to sender" });
         const request = parseTriggerRequest(await readInternalBody(), (id) => routines!.routineHeld(id) ? "schedule" : appTriggers.isApp(id) ? "app" : "webhook");
         if (!request.ok) return json(res, 400, { error: request.error });
+        const voiceScope = voiceScheduleScope(internalCapability);
+        const action = (request.kind === "schedule" ? request.proposal : request.operation).action;
+        if (voiceScope && !(action === "delete" || action === "pause" ? voiceScope.allowsCancel : voiceScope.allowsCreate)) {
+          return json(res, 403, { error: "The caller did not authorize this automation change." });
+        }
         const hiddenTrigger = teamRoutines.hiddenTrigger(request, fromThreadId); if (hiddenTrigger) return json(res, 404, { error: hiddenTrigger });
         const target = triggerTarget(from, request.forBotId, (id) => store.bot(id));
         if ("error" in target) return json(res, target.status, { error: target.error });
@@ -13124,11 +13284,16 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           return json(res, persistence.status, { error: persistence.error });
         }
         const sender = owner.group ? { botId: from.id, name: from.name, color: from.color } : undefined;
-        if (request.kind === "app") return appTriggers.submit(res, json, { ...triggerContext, operation: request.operation, forBot, sender });
+        if (request.kind === "app") return appTriggers.submit(res, json, { ...triggerContext, operation: request.operation, forBot, sender,
+          committed: (action, effectId, toolCallId, event) => {
+            const operation = automationEffect(action);
+            if (operation) recordLiveEffect(internalCapability, { kind: "app-event", operation, effectId, toolCallId, ...(event ? { schedule: event } : {}) });
+          } });
         if (request.kind === "webhook") {
           // Its calls start the owner's bot: a turn the Cloud's owner did not drive cannot add or change one.
           if (cloudGuestDriven(fromThreadId)) return json(res, 403, { error: "Only the Cloud's owner can set up or change webhook triggers. Tell the person to ask from their own conversation." });
           let applied: ReturnType<WebhookRequestService["submit"]>;
+          const previous = request.operation.webhookId ? webhooks.list().find((hook) => hook.id === request.operation.webhookId) : undefined;
           try {
             applied = webhookRequests.submit({ botId: from.id, threadId: fromThreadId, operation: { ...request.operation, forBot }, from: sender, canCommit: () => internalCapabilityIsActive(internalCapability) });
           } catch (error) {
@@ -13136,6 +13301,14 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           }
           appendDecision(DATA_DIR, { threadId: fromThreadId, requestId: applied.requestId, botId: from.id, botName: from.name,
             tool: applied.action === "create" ? "create_trigger" : "manage_trigger", summary: applied.summary, decision: "auto-approved", source: "routine" });
+          const operation = automationEffect(applied.action);
+          if (operation && !forBot && voiceScope) {
+            const saved = webhooks.list().find((hook) => hook.id === applied.resultId && hook.botId === from.id);
+            if ((saved || operation === "cancelled" && previous?.botId === from.id && previous.id === applied.resultId) &&
+                (operation !== "paused" || saved?.enabled === false) && (operation !== "resumed" || saved?.enabled === true)) {
+              recordLiveEffect(internalCapability, { kind: "webhook", operation, effectId: applied.resultId, toolCallId: applied.requestId });
+            }
+          }
           const hookOwner = store.bot(forBot?.botId ?? from.id);
           return json(res, 201, { ...applied, ...(applied.action === "create" && hookOwner ? addressFor({ from, owner: hookOwner, guestDriven: false, outsideDriven: outsideDrivenThread(fromThreadId) }, webhooks, applied.resultId, webhookIngressStatus().baseUrl) : {}) });
         }
@@ -13147,6 +13320,7 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         const ownersTurn = !outside && !othersWait && (cloudOwnerOnlyThread(fromThreadId) || cloudRoutineRunIsOwners(run, from.id, fromThreadId));
         const ownersLevel = !outside && !othersWait && CLOUD_HOME && !cloudGuestDriven(fromThreadId) && (proposedInput.action === "create" ||
           cloudRoutineAuthors?.writer(String(proposedInput.routineId)) === CLOUD_OWNER_KEY) && (run?.threadId === fromThreadId || ownerSpokeOnly(store.messagesFor(fromThreadId), cloudThreadStarters(fromThreadId), cloudProvenOwnerPerson, cloudCardAnswerer));
+        const previous = typeof proposedInput.routineId === "string" ? routines?.routineById(proposedInput.routineId) : undefined;
         const proposed = await routineRequests.submit({
           botId: from.id,
           threadId: fromThreadId,
@@ -13177,6 +13351,18 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           decision: "auto-approved",
           source: proposed.appliedBy ?? "routine",
         });
+        if (proposed.state === "applied" && "result" in proposed && proposed.result && !forBot) {
+          const { action, resultId } = proposed.result;
+          const saved = routines?.routineById(resultId);
+          const operation = automationEffect(action);
+          if (operation === "cancelled" && !saved && previous?.id === resultId && previous.botId === from.id) {
+            recordLiveEffect(internalCapability, { kind: "routine", operation, effectId: resultId, toolCallId: proposed.requestId });
+          } else if (operation && saved?.botId === from.id && (saved.sourceThreadId === fromThreadId || previous?.id === resultId) &&
+              (operation !== "paused" || !saved.enabled) && (operation !== "resumed" || saved.enabled)) {
+            recordLiveEffect(internalCapability, { kind: "routine", operation, effectId: resultId, toolCallId: proposed.requestId,
+              schedule: JSON.stringify(agentRoutine(saved).schedule).slice(0, 500), timezone: saved.schedule.type === "cron" ? saved.schedule.timeZone : routineTimeZone() });
+          }
+        }
         return json(res, 201, proposed);
       }
       if (method === "POST" && path === "/api/internal/team-memory") {
@@ -13268,7 +13454,7 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         });
         return json(res, 201, proposed);
       }
-      if (await dispatchRoutes([createCheckBackToolRoutes({ ready: async () => { await lendingMemory?.prime(internalCapability.botId); }, checkBacks, requireActive: requireActiveInternalCapability, readBody: readInternalBody, botId: () => internalSender.id, threadId: () => internalCapability.threadId, zone: () => proactive.brief.timeZone() ?? routineTimeZone(), origin: () => { const origin = turnOrigin(internalCapability); return origin.kind === "user" ? withPerson(origin, origin.person ?? threadPersonKey(internalCapability.threadId)) : origin; }, ownerLine: () => checkBackOwnerLine(internalCapability), refusal: () => { const source = connectorThread(internalSender.id, internalCapability.threadId); return checkBackRefusal({ owned: source !== null, room: Boolean(source?.group), depth: internalCapability.depth, handedOff: Boolean(internalCapability.roomHandoffId), routineRun: Boolean(activeRoutineRunForThread(internalCapability.threadId)), outsideDriven: outsideDrivenThread(internalCapability.threadId) || outsideWorkStaysHere(internalCapability.threadId), personStarted: turnOrigin(internalCapability).kind === "user", guest: cloudGuestDriven(internalCapability.threadId) }); } }), teamBoard.toolRoutes({ requireActive: requireActiveInternalCapability, readBody: readInternalBody, botId: () => internalSender.id, threadId: () => internalCapability.threadId }), createBurstProposalRoutes({ requireActive: requireActiveInternalCapability, readBody: readInternalBody, refusal: () => burstProposalRefusal({ owner: connectorThread(internalSender.id, internalCapability.threadId), outside: outsideWorkStaysHere(internalCapability.threadId), self: selfThreadRefusal({ handoff: Boolean(internalCapability.roomHandoffId), requestLine: store.activePath(internalCapability.threadId).findLast((line) => line.role === "user" && line.kind === "text") }) }), model: () => burst.model(internalSender, internalCapability.threadId), propose: (plan) => burst.propose({ ...plan, botId: internalSender.id, threadId: internalCapability.threadId }) }), createInternalChiefTeamRoutes({ bot: () => store.bot(internalCapability.botId), requireActive: requireActiveInternalCapability,
+      if (await dispatchRoutes([createCheckBackToolRoutes({ ready: async () => { await lendingMemory?.prime(internalCapability.botId); }, checkBacks, scopedRequest: () => voiceScheduleScope(internalCapability), committed: (operation, record) => recordLiveEffect(internalCapability, { kind: "check-back", operation, effectId: record.id, toolCallId: `check_back-${operation}-${record.id}`, schedule: new Date(record.dueAt).toISOString(), timezone: record.zone }), requireActive: requireActiveInternalCapability, readBody: readInternalBody, botId: () => internalSender.id, threadId: () => internalCapability.threadId, zone: () => proactive.brief.timeZone() ?? routineTimeZone(), origin: () => { const origin = turnOrigin(internalCapability); return origin.kind === "user" ? withPerson(origin, origin.person ?? threadPersonKey(internalCapability.threadId)) : origin; }, ownerLine: () => checkBackOwnerLine(internalCapability), refusal: () => { const source = connectorThread(internalSender.id, internalCapability.threadId); return checkBackRefusal({ owned: source !== null, room: Boolean(source?.group), depth: internalCapability.depth, handedOff: Boolean(internalCapability.roomHandoffId), routineRun: Boolean(activeRoutineRunForThread(internalCapability.threadId)), outsideDriven: outsideDrivenThread(internalCapability.threadId) || outsideWorkStaysHere(internalCapability.threadId), personStarted: turnOrigin(internalCapability).kind === "user", guest: cloudGuestDriven(internalCapability.threadId) }); } }), teamBoard.toolRoutes({ requireActive: requireActiveInternalCapability, readBody: readInternalBody, botId: () => internalSender.id, threadId: () => internalCapability.threadId }), createBurstProposalRoutes({ requireActive: requireActiveInternalCapability, readBody: readInternalBody, refusal: () => burstProposalRefusal({ owner: connectorThread(internalSender.id, internalCapability.threadId), outside: outsideWorkStaysHere(internalCapability.threadId), self: selfThreadRefusal({ handoff: Boolean(internalCapability.roomHandoffId), requestLine: store.activePath(internalCapability.threadId).findLast((line) => line.role === "user" && line.kind === "text") }) }), model: () => burst.model(internalSender, internalCapability.threadId), propose: (plan) => burst.propose({ ...plan, botId: internalSender.id, threadId: internalCapability.threadId }) }), createInternalChiefTeamRoutes({ bot: () => store.bot(internalCapability.botId), requireActive: requireActiveInternalCapability,
         teams: teamSetupTeams, bots: () => store.bots, instances: () => registry.describe() }), createInternalModelRoutes({ requireActive: requireActiveInternalCapability, menu: (search) => ownThreads.menu(internalCapability.botId, internalCapability.threadId, search) })], { req, res, url, path, method, auth, json, readBody })) return;
       if (method === "POST" && path === "/api/internal/team-setup-requests") {
         const parsed = z.object({ fromBotId: z.string().optional(), fromThreadId: z.string().optional(), plan: z.unknown() }).strict().safeParse(await readInternalBody());

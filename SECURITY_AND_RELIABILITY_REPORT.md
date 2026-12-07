@@ -1,5 +1,9 @@
 # Security and reliability report
 
+The incremental branch bounds verified effects to the canonical request and owner scope. Untrusted model output cannot create an execution receipt. Native voice requests cannot steer into an unrelated running turn. Scoped ACP writes reject escaped, redirected and mismatching destinations and verify the stored bytes. OpenCode's voice permission policy and the existing explicit approval channel remain engine-level controls. File symlink privileges, unrestricted tool execution, connected account semantics and directory replacement races retain the verification limits described in the [incremental report](NEXT_IMPLEMENTATION_REPORT.md).
+
+A filename-only scan for common provider keys and PEM headers found zero candidates in the staged change paths. The older tracked `.tmpexp` files stayed outside the change. Local `.env` files and variants are ignored across the repository, with checked-in templates retained. The Windows Electron directory-link cases pass with junction fixtures. The host still refuses creation of file symlinks for the original Electron and Email containment cases. [Verification status](TEST_RESULTS.md)
+
 Evidence paths outside this repository identify artifacts kept in the local audit workspace. The reports record the results and procedures.
 
 ## Verified controls

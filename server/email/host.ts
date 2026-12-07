@@ -50,6 +50,9 @@ export interface EmailHostDeps {
 
 /** Reads one of the calling bot's own files for an attachment, by attach_file's rule (server/bot-attachment.ts readBotFile). */
 export type EmailFileReader = (path: string) => Promise<{ name: string; mime: string; content: Buffer }>;
+type EmailEffect = { operation: "accepted-by-mail-server"; effectId: string; accepted: number; rejected: number } | { operation: "draft-saved"; effectId: string };
+type ScopedEmail = { request: string; committed(effect: EmailEffect): void };
+type EmailOutcome = { result: EmailToolResult; activity?: string; effect?: EmailEffect };
 
 /** Whether this bot gets the Email tools at all: off with connected apps off, or with a scope or grant record that leaves it out. */
 export function emailAllowedFor(bot: Pick<EmailBot, "composio" | "connectorScopes" | "connectorTools">): boolean {
@@ -116,7 +119,7 @@ export function createEmailHost(deps: EmailHostDeps) {
     return { files };
   }
 
-  async function call(name: EmailToolName, args: Record<string, any>, mailbox: EmailAccount, capability: { botId: string; threadId: string }, assertActive: () => void, openFile?: EmailFileReader): Promise<{ result: EmailToolResult; activity?: string }> {
+  async function call(name: EmailToolName, args: Record<string, any>, mailbox: EmailAccount, capability: { botId: string; threadId: string }, assertActive: () => void, openFile?: EmailFileReader): Promise<EmailOutcome> {
     const { guard } = service;
     const box = typeof args.mailbox === "string" && args.mailbox ? args.mailbox : "INBOX";
     const limit = Math.min(args.limit ?? 20, LIST_MAX);
@@ -135,7 +138,10 @@ export function createEmailHost(deps: EmailHostDeps) {
           const references = [...ancestors, ...(original.messageId ? [original.messageId] : [])];
           threading = { ...(original.messageId ? { inReplyTo: original.messageId } : {}), ...(references.length ? { references: references.join(" ") } : {}) };
         }
-        return { result: emailText({ account: from, ...await run.sendMessage(mailbox, guard, { to: args.to, subject: args.subject, text: args.text, ...pick(args, ["cc", "bcc", "html", "inline_images"]), ...await files(args.attachments, openFile), ...threading }, assertActive) }) };
+        const sent = await run.sendMessage(mailbox, guard, { to: args.to, subject: args.subject, text: args.text, ...pick(args, ["cc", "bcc", "html", "inline_images"]), ...await files(args.attachments, openFile), ...threading }, assertActive);
+        return { result: emailText({ account: from, ...sent }), ...(sent.messageId && sent.accepted.length ? { effect: {
+          operation: "accepted-by-mail-server", effectId: sent.messageId, accepted: sent.accepted.length, rejected: sent.rejected.length,
+        } } : {}) };
       }
       case "EMAIL_MOVE_MESSAGES": {
         const moved = await run.moveMessages(mailbox, guard, { mailbox: box, uids: args.uids, ...(args.to ? { to: args.to } : {}), ...(args.role ? { role: args.role } : {}) });
@@ -144,8 +150,10 @@ export function createEmailHost(deps: EmailHostDeps) {
           ...(moved.moved.length ? { activity: serverLine(conversationLanguage(capability.threadId), "server.email.moved", { address: from, count: moved.moved.length, mailbox: moved.to }) } : {}),
         };
       }
-      case "EMAIL_SAVE_DRAFT":
-        return { result: emailText({ account: from, ...await run.saveDraft(mailbox, guard, { subject: args.subject, text: args.text, ...pick(args, ["to", "cc", "bcc", "html", "inline_images", "mailbox"]), ...await files(args.attachments, openFile), ...(args.replace_uid ? { replaceUid: args.replace_uid } : {}) }) }) };
+      case "EMAIL_SAVE_DRAFT": {
+        const saved = await run.saveDraft(mailbox, guard, { subject: args.subject, text: args.text, ...pick(args, ["to", "cc", "bcc", "html", "inline_images", "mailbox"]), ...await files(args.attachments, openFile), ...(args.replace_uid ? { replaceUid: args.replace_uid } : {}) });
+        return { result: emailText({ account: from, ...saved }), ...(saved.uid ? { effect: { operation: "draft-saved", effectId: `${saved.mailbox}:${saved.uid}` } } : {}) };
+      }
     }
   }
 
@@ -171,7 +179,7 @@ export function createEmailHost(deps: EmailHostDeps) {
     /** The JSON-RPC entry the harness proxy reaches: tools/list (what this bot may run) and tools/call (validate, verdict, run). */
     /** `readOnly`: only the reading tools, and what any other answers (work from the person's other place, server/bot-link/far-side.ts). */
     /** `openFile`: reads the bot's own files for `attachments`; without it no file can be attached. */
-    async handle(body: unknown, capability: { botId: string; threadId: string }, assertActive: () => void, readOnly?: string, openFile?: EmailFileReader): Promise<{ tools: EmailTool[]; instructions: string } | EmailToolResult> {
+    async handle(body: unknown, capability: { botId: string; threadId: string }, assertActive: () => void, readOnly?: string, openFile?: EmailFileReader, voice?: ScopedEmail): Promise<{ tools: EmailTool[]; instructions: string } | EmailToolResult> {
       const request = (body ?? {}) as { method?: unknown; params?: unknown };
       // Re-read the live bot on every call, so a permission change wins over a request authenticated under the old one.
       const verdict = (name: string): Verdict => {
@@ -193,13 +201,21 @@ export function createEmailHost(deps: EmailHostDeps) {
       const bot = deps.bot(capability.botId);
       appendDecision(deps.dataDir, { threadId: capability.threadId, botId: capability.botId, ...(bot ? { botName: bot.name } : {}), tool: name, decision: allowed.ok ? "auto-approved" : "auto-denied", source: "connector-scope", rule: allowed.rule });
       if (!allowed.ok) return emailError(allowed.text);
+      if (voice && name === "EMAIL_SEND_MESSAGE") {
+        const wanted = new Set(voice.request.toLowerCase().match(/[\w.+-]+@[a-z0-9.-]+\.[a-z]{2,}/g) ?? []);
+        const targets = [args.to, args.cc, args.bcc].flatMap((value) => Array.isArray(value) ? value : []);
+        if (!/^(?:please\s+)?send\b/i.test(voice.request.trim()) || /\b(?:not|never|don't)\b/i.test(voice.request) ||
+            !targets.length || targets.some((address) => typeof address !== "string" || !wanted.has(address.trim().toLowerCase()))) {
+          return emailError("The call did not authorize these exact recipients. Ask the caller to type the send request and all email addresses in chat.");
+        }
+      }
       const mailbox = account(args.account);
       if ("content" in mailbox) return mailbox;
       const cantSend = name === "EMAIL_SEND_MESSAGE" ? sendingProblem(mailbox) : undefined;
       if (cantSend) return emailError(EMAIL_CANT_SEND_TEXT(mailbox.address, cantSend));
       // Before anything comes back: a failure halfway must not leave mail in a conversation not marked as outside work.
       if (isEmailRead(name)) deps.markOutside(capability.threadId);
-      let outcome: { result: EmailToolResult; activity?: string };
+      let outcome: EmailOutcome;
       try {
         outcome = await call(name, args, mailbox, capability, assertActive, openFile);
       } catch (error) {
@@ -215,6 +231,7 @@ export function createEmailHost(deps: EmailHostDeps) {
           : failed.message);
       }
       const result = outcome.result;
+      if (outcome.effect) voice?.committed(outcome.effect);
       assertActive();
       if (mailbox.problem && !result.isError) service.store.markProblem(mailbox.address, mailbox.password, undefined);
       const summary = name === "EMAIL_SEND_MESSAGE" && !result.isError

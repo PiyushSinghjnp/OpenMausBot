@@ -347,7 +347,9 @@ export class FishRelay implements LiveSocket {
       } else if (this.native && event.type === "voiceOutput") {
         this.deliver({ type: "session.voice.final", role: "bot", id: event.segmentId, text: event.text });
       } else if (this.native && event.type === "voiceQuery") {
-        this.deliver({ type: "session.voice.query", id: event.id, query: event.query });
+        this.deliver({ ...event, type: "session.voice.query" });
+      } else if (this.native && event.type === "narrationCheckpoint") {
+        this.deliver({ type: "session.narration.checkpoint", checkpoint: event.checkpoint });
       }
     }
     return true;

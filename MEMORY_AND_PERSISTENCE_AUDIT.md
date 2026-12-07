@@ -1,5 +1,7 @@
 # Memory and persistence audit
 
+The native recall tool checks for a recent finalized caller request and uses a short phrase from it. It searches permitted memory indexes and other visible conversations for the selected bot only and redacts bounded excerpts before returning them. The existing index owns correction and supersession rules. Memory mutations remain on the selected agent's existing authorized paths. Chat history and saved narration checkpoints have separate retention. [Incremental verification](NEXT_IMPLEMENTATION_REPORT.md)
+
 Evidence paths outside this repository identify artifacts kept in the local audit workspace. The reports record the results and procedures.
 
 | Layer | Current behavior | Evidence and remaining qualification |

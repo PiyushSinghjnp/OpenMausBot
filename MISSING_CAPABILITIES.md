@@ -1,5 +1,12 @@
 # Missing and unqualified capabilities
 
+## Remaining after the incremental upgrade
+
+- Exact effect receipts for arbitrary installed tools, Calendar edits, external automation brokers and engine-owned files without signed read-back. Native Email SMTP acceptance is separate from final delivery to a recipient.
+- Stable app control for OpenCode-internal child workers, selective steer for workers, generic pause/resume, and durable dependency plans with explicit aggregation and conflict adjudication.
+- Physical-microphone acoustic testing, Tailscale/iPhone network transitions, joined remote device notification outcomes and real connected-account workflows.
+- Acoustic validation of provider timing and narrative quality. The branch exercises replay, duration, checkpoint and renewal with simulated audio. [Incremental report](NEXT_IMPLEMENTATION_REPORT.md)
+
 ## Missing from the current native voice orchestration contract
 
 | Gap | Consequence | Requirements |

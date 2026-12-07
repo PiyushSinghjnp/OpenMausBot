@@ -2,7 +2,7 @@
 // was said to the harness as on a Fish Audio call. The token's setup is locked by the harness (server/live-gemini.ts), so
 // the setup sent here only names the model and the session to resume.
 import type { LiveGeminiSession } from "../../shared/wire";
-import { LIVE_NARRATION_CHECKPOINT_TOOL, LIVE_NARRATION_INTENT_TOOL, LIVE_TYPED_CONTEXT, LIVE_VOICE_CONTEXT_PREFIX, LIVE_VOICE_HISTORY_TOOL, LIVE_VOICE_STATUS_TOOL } from "../../shared/live-call";
+import { LIVE_NARRATION_CHECKPOINT_TOOL, LIVE_NARRATION_INTENT_TOOL, LIVE_TYPED_CONTEXT, LIVE_VOICE_CONTEXT_PREFIX, LIVE_VOICE_HISTORY_TOOL, LIVE_VOICE_STATUS_TOOL, LIVE_VOICE_MEMORY_TOOL, LIVE_VOICE_CANCEL_TOOL, LIVE_VOICE_REVISE_TOOL } from "../../shared/live-call";
 import { t } from "./i18n";
 import { browserGeminiAudio, type GeminiAudio } from "./live-call-gemini-audio";
 import { LiveNarration } from "./live-call-narration";
@@ -26,9 +26,11 @@ const NARRATION_PROGRESS_MS = 20_000;
 const MAX_NATIVE_SOCKET_QUEUE = 64 * 1024;
 const MAX_NATIVE_PLAYBACK_SECONDS = 60;
 const MAX_NATIVE_OUTBOX = 80;
+const RECENT_PROVIDER_TOOLS = 512;
 const MAX_NATIVE_TRANSCRIPT = 2_000;
 const MAX_NATIVE_OUTPUT_TRANSCRIPT = MAX_NATIVE_TRANSCRIPT * 32;
 const NATIVE_PCM = /^audio\/pcm(?:;\s*rate=24000)?$/i;
+const INCOMPLETE_SPEECH = /(?:[,\-–—…]|\b(?:and|or|because|if|but|um+|uh+|matlab|lekin|aur)|(?:और|लेकिन|क्योंकि|मतलब))\s*$/iu;
 /** A session that only hears ends what the person said when Gemini starts its own answer, or after this long without words. */
 export const EARS_QUIET_MS = 2_000;
 
@@ -168,6 +170,7 @@ class GeminiLiveSession implements FishAgentSession {
   private narrationDone: { text: string; repeated: boolean } | null = null;
   private narrationMarks: { at: number; tail: string }[] = [];
   private narrationHeardTail = "";
+  private narrationSavedAt = 0;
   private nativeGoAway: ReturnType<typeof setTimeout> | null = null;
   private nativeTurnOpen = false;
   private nativeRepeated = false;
@@ -180,6 +183,7 @@ class GeminiLiveSession implements FishAgentSession {
     this.options = options;
     this.deps = deps;
     this.sessionToken = options.sessionToken;
+    if (options.native && options.narrationCheckpoint) this.narration.restore(options.narrationCheckpoint);
   }
 
   /** Resolves once Gemini has taken the setup and the microphone is open. */
@@ -496,7 +500,7 @@ class GeminiLiveSession implements FishAgentSession {
       }
     } else if (activity === "ACTIVITY_END") {
       this.clearActivityNotice();
-      if (this.options.native) this.holdNativeCallerSpeech(HEARD_QUIET_MS);
+      if (this.options.native) this.holdNativeCallerSpeech(INCOMPLETE_SPEECH.test(this.heard) ? 850 : HEARD_QUIET_MS);
     } else if (this.options.native && (content?.interrupted || content?.interimInputTranscription?.text || content?.inputTranscription?.text)) {
       if (!this.nativeCallerActive && !this.muted) this.beginNativeCaller(false);
       this.holdNativeCallerSpeech(HEARD_WAIT_MS);
@@ -569,8 +573,8 @@ class GeminiLiveSession implements FishAgentSession {
         this.heardThisTurn = false;
         if (this.options.native) {
           this.interruptNarration(true);
+          if (!this.nativeInterrupted || this.speaking) this.dropNativeOutput();
           this.nativeInterrupted = true;
-          this.dropNativeOutput();
         } else {
           this.audio?.flush();
           this.turnDone = true;
@@ -653,6 +657,7 @@ class GeminiLiveSession implements FishAgentSession {
       this.narrationHeardTail = "";
       this.clearNarrationTimers();
       if (this.narration.finishPassage(playback(this.audio).speech, text, repeated)) this.resetNativeRecovery();
+      this.rememberNarration();
       if (this.narration.stalled) this.noticeStalledNarration();
     }
     if (this.speaking) {
@@ -682,14 +687,15 @@ class GeminiLiveSession implements FishAgentSession {
           this.handleNarrationTool(call);
           return false;
         }
-        if (!call.id || this.nativeToolIds.has(call.id) || this.nativeToolIds.size >= 6_000) return false;
+        if (!call.id || this.nativeToolIds.has(call.id)) return false;
+        if (this.nativeToolIds.size >= RECENT_PROVIDER_TOOLS) this.nativeToolIds.delete(this.nativeToolIds.values().next().value!);
         this.nativeToolIds.add(call.id);
         if (call.name === LIVE_VOICE_STATUS_TOOL || call.name === LIVE_VOICE_HISTORY_TOOL) {
           this.callsAfterHandle.add(call.id);
           this.runToolCall(call);
           return false;
         }
-        if (call.name === "delegate") {
+        if (call.name === "delegate" || call.name === LIVE_VOICE_MEMORY_TOOL || call.name === LIVE_VOICE_CANCEL_TOOL || call.name === LIVE_VOICE_REVISE_TOOL) {
           if (!this.narration.generating || this.nativeCallerActive || this.heardThisTurn) return true;
           this.nativeToolResponse(call, "Narration context cannot submit work. Wait for a new request from the caller.");
           return false;
@@ -714,6 +720,7 @@ class GeminiLiveSession implements FishAgentSession {
     }
     for (const id of ids) {
       if (this.options.native && !this.nativeToolIds.has(id)) continue;
+      if (this.cancelledCalls.size >= RECENT_PROVIDER_TOOLS) this.cancelledCalls.delete(this.cancelledCalls.values().next().value!);
       this.cancelledCalls.add(id);
       this.callsAfterHandle.delete(id);
     }
@@ -925,8 +932,8 @@ class GeminiLiveSession implements FishAgentSession {
     if (!this.heard) this.heardThisTurn = false;
     const droppingNarration = this.narration.generating;
     this.interruptNarration(true);
-    if ((this.speaking && (droppingNarration || this.turnDone)) || (droppingNarration && this.nativeTurnOpen)) {
-      if (fence && this.nativeTurnOpen) this.nativeInterrupted = true;
+    if (this.speaking || (droppingNarration && this.nativeTurnOpen)) {
+      if (fence && (this.nativeTurnOpen || !this.turnDone)) this.nativeInterrupted = true;
       this.dropNativeOutput();
     }
   }
@@ -965,6 +972,7 @@ class GeminiLiveSession implements FishAgentSession {
     const result = allow && request && Date.now() - request.at <= HEARD_WAIT_MS * 3
       ? this.narration.apply(call.args ?? {}, request.text, playback(this.audio).speech)
       : "No new caller instruction was confirmed. Do not start or change a narration.";
+    if (allow && request) this.rememberNarration();
     this.sendNarrationIntentResponse(call, result);
     this.watchNarration();
   }
@@ -982,6 +990,7 @@ class GeminiLiveSession implements FishAgentSession {
     const position = playback(this.audio);
     const heard = this.narrationMarks.findLast(({ at }) => at + 0.25 <= position.played)?.tail ?? this.narrationHeardTail;
     const heardSeconds = this.narration.interrupt(position.speech, heard, awaitingCaller);
+    if (heardSeconds > 0) this.rememberNarration();
     this.narrationMarks = [];
     this.narrationHeardTail = "";
     this.narrationDone = null;
@@ -989,10 +998,20 @@ class GeminiLiveSession implements FishAgentSession {
     return heardSeconds;
   }
 
+  private rememberNarration(): void {
+    const checkpoint = this.narration.snapshot();
+    if (checkpoint) this.options.callbacks.onNarrationCheckpoint?.(checkpoint);
+  }
+
   private markNarrationTranscript(): void {
-    const { played, queued } = playback(this.audio);
+    const { played, queued, speech } = playback(this.audio);
     while (this.narrationMarks[0] && this.narrationMarks[0].at + 0.25 <= played) {
       this.narrationHeardTail = this.narrationMarks.shift()!.tail;
+    }
+    if (this.narrationHeardTail && played - this.narrationSavedAt >= 15) {
+      const checkpoint = this.narration.snapshot(speech, this.narrationHeardTail);
+      if (checkpoint) this.options.callbacks.onNarrationCheckpoint?.(checkpoint);
+      this.narrationSavedAt = played;
     }
     const last = this.narrationMarks.at(-1);
     if ((!last || queued - last.at >= 0.4) && this.narrationMarks.length < 160) {

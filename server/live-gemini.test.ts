@@ -88,6 +88,7 @@ describe("a Gemini Live call's token", () => {
     expect(body.fieldMask.split(",")).toEqual(expect.arrayContaining(["realtimeInputConfig.activityHandling", "realtimeInputConfig.automaticActivityDetection", "tools"]));
     expect(body.bidiGenerateContentSetup.tools[0].functionDeclarations).toMatchObject([
       { name: "delegate", behavior: "NON_BLOCKING" }, { name: "get_task_status", behavior: "NON_BLOCKING" },
+      { name: "cancel_task", behavior: "NON_BLOCKING" }, { name: "revise_task", behavior: "NON_BLOCKING" }, { name: "recall_memory", behavior: "NON_BLOCKING" },
       { name: "recent_messages", behavior: "NON_BLOCKING" },
       { name: "set_narration_intent", behavior: "BLOCKING" },
       { name: "save_narration_checkpoint", behavior: "NON_BLOCKING" },

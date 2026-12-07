@@ -204,6 +204,7 @@ export function createAppTriggerHost(deps: AppTriggerHostDeps) {
     operation: { action: string; trigger?: unknown; triggerId?: string; changes?: unknown };
     forBot?: { botId: string; name: string };
     sender?: { botId: string; name: string; color: string };
+    committed?(action: string, id: string, requestId: string, event?: string): void;
   }): Promise<void> {
     // Its events would stream the owner's app data into a conversation someone else drives.
     if (input.guestDriven) return json(res, 403, { error: GUEST_REFUSAL });
@@ -214,9 +215,15 @@ export function createAppTriggerHost(deps: AppTriggerHostDeps) {
       return json(res, 403, { error: `${owner.name} has not been given access to ${appLabel(app)}. Ask the person to allow it under the bot's Access settings; do not retry until they have.` });
     }
     try {
+      const before = input.operation.triggerId ? manager.get(input.operation.triggerId) : null;
       const applied = await requests.submit({ botId: input.from.id, threadId: input.threadId, operation: { ...input.operation, forBot: input.forBot }, from: input.sender, canCommit: input.canCommit });
       deps.audit({ threadId: input.threadId, requestId: applied.requestId, botId: input.from.id, botName: input.from.name,
         tool: applied.action === "create" ? "create_trigger" : "manage_trigger", summary: applied.summary });
+      const after = manager.get(applied.resultId);
+      if (!input.forBot && (after?.botId === input.from.id || applied.action === "delete" && !after && before?.botId === input.from.id) &&
+          (applied.action !== "pause" || after?.enabled === false) && (applied.action !== "resume" || after?.enabled === true)) {
+        input.committed?.(applied.action, applied.resultId, applied.requestId, after?.event);
+      }
       return json(res, 201, applied);
     } catch (error) {
       return json(res, status(error), { error: error instanceof Error ? error.message : String(error) });

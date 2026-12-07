@@ -1,5 +1,7 @@
 # Agent orchestration audit
 
+The development branch separates acceptance, active dispatch, agent-turn completion and verified tool effects. Status matches canonical request IDs and the current caller, bot and thread. The existing job coordinator supplies app-managed workers. Selected-engine steering applies to the active parent when supported, and worker cancellation applies to a matched app-managed assignment. Engine-internal OpenCode child IDs remain outside this contract. The coordinator's existing parallel work and restart logic stay in use. Interrupted voice work with uncertain external effects is fenced from automatic restart replay. [Incremental verification](NEXT_IMPLEMENTATION_REPORT.md)
+
 Evidence paths outside this repository identify artifacts kept in the local audit workspace. The reports record the results and procedures.
 
 OpenMausBot has two independent execution paths. Gemini Live owns speech capture, generation, playback and interruption. The selected chat agent owns compute and tools. A caller's finalized voice transcript is the source of delegated work. The controller verifies that provenance, uses existing thread admission, and correlates task receipts and terminal chat records.

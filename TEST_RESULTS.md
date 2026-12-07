@@ -1,5 +1,21 @@
 # Gemini 4 Live audit results
 
+## Incremental development branch
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| Live transport, admission, narration, scheduler, selected-engine approvals and native mail host | 515 passed, 4 skipped across 14 Vitest files. After adding the scoped native control case, all 170 controller tests passed on a focused rerun. | The loopback harness used fake Gemini PCM and gated compute. One reminder was independently read from the fixture scheduler and matched the outbound spoken update record. The spoken wrong-path fixture was denied. Native mail used a synthetic provider response. |
+| Replay and virtual endurance | Passed the old 6,000-tool ceiling with progressing chronological IDs. An old ID did not receive a second receipt. | `server/live-call-controller.test.ts` and the existing native narration simulator. |
+| Scope and recovery | Passed exact destination, junction and traversal rejection, durable pause, cancellation and fresh checkpoint restore. | `server/live-execution-receipts.test.ts` and `src/lib/live-call-narration.test.ts`. |
+| Proactive authority follow-up | Two P01 cases passed. | A spoken request to read a reminder triggered a scheduling attempt in the fake agent. The scheduler blocked the write and the original record remained the only one. An explicit reminder request still committed and read back successfully. |
+| Broader inherited run | 469 passed, 24 skipped, 2 failed tests and 2 failed suite setups in the first combined run. | The hosted-access fixture passed in a serial rerun. Git for Windows OpenSSL restored the TLS tests. The mail file-symlink assertion still stops at host `EPERM`. The routine test now constructs local timestamps at execution time and isolates its DST case, with the original expectations preserved. The scheduler and provider retest passed 277 tests. |
+| Electron | Initial full run produced 2,730 passes, 63 skips and 4 Windows `EPERM` failures. Two directory fixtures subsequently passed using junctions, with their assertions unchanged. | Junction retest had 19 passes and 1 skip. File-symlink cases still require the host privilege. |
+| Type checking, lint, renderer and server builds | Passed. | `pnpm typecheck`, `pnpm lint`, `pnpm build` and `pnpm build:server` exited 0. The packaged-server smoke passed its nine checks. The renderer used a 4,608 MiB Node heap and issued existing CSS, bundling and size warnings. |
+| Short actual Gemini voice | Partial. | The separate desktop used `models/gemini-4-live`. Four clean default-VAD prompts produced English, Hindi and Hinglish replies without compute delegation. The hesitation case answered prematurely, and correction carried into the following quiet-input case. A second run with lower end sensitivity still produced early speech. The branch retains the default provider sensitivity. |
+| Physical microphone, iPhone/Tailscale and headless renderer | Unverified in this upgrade. | The Windows desktop run exercised its existing call interface with prerecorded input and captured PCM. The inherited headless browser timeout is separate from that desktop run. |
+
+The 113 case totals in the original parity audit refer to the older real-world evidence. [Current implementation and qualification](NEXT_IMPLEMENTATION_REPORT.md)
+
 Evidence paths outside this repository identify artifacts kept in the local audit workspace. The reports record the results and procedures.
 
 The runtime-context retest is recorded below, followed by the original audit and [continuous narration verification](#continuous-narration-verification).

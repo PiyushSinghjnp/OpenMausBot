@@ -1,8 +1,9 @@
 import { z } from "zod";
+import { createHash } from "node:crypto";
 
 import type { RequestAuth } from "../request-auth.ts";
 import { parseWhen, validZone, wallClockLabel, WHEN_HELP } from "../host/check-back-time.ts";
-import { checkBackList, CONDITION_MAX, NOTE_MAX, type CheckBacks } from "../host/check-backs.ts";
+import { checkBackList, CONDITION_MAX, NOTE_MAX, type CheckBackRecord, type CheckBacks } from "../host/check-backs.ts";
 import type { WorkOrigin } from "../peer-provenance.ts";
 import { refusalText } from "../user-errors.ts";
 import { PASS, type RouteHandler } from "./table.ts";
@@ -51,6 +52,8 @@ export interface CheckBackToolDeps {
   ready?(): Promise<void>;
   readBody(): Promise<unknown>;
   now?: () => number;
+  committed?(action: "created" | "cancelled", record: CheckBackRecord): void;
+  scopedRequest?(): { id: string; allowsCancelAll: boolean; allowsCreate: boolean; allowsCancel: boolean } | undefined;
 }
 
 /** The check_back tool: set one (when + note), cancel one (cancel: id or "all"), or list them (neither). */
@@ -72,13 +75,21 @@ export function createCheckBackToolRoutes(deps: CheckBackToolDeps): RouteHandler
     if (body.when === undefined && body.note === undefined && body.cancel === undefined) return json(res, 200, { text: listed() });
     const refused = deps.refusal();
     if (refused) return json(res, 403, { error: refused });
+    const scope = deps.scopedRequest?.();
     if (body.cancel !== undefined) {
+      if (scope && (!scope.allowsCancel || body.cancel.trim() === "all" && !scope.allowsCancelAll)) return json(res, 403, { error: "The caller did not authorize cancelling those check-backs." });
       const ids = body.cancel.trim() === "all" ? pending().map((record) => record.id) : [body.cancel.trim()];
       const mine = new Set(pending().map((record) => record.id));
-      const stopped = ids.filter((one) => mine.has(one) && deps.checkBacks.cancel(one));
+      const stopped = ids.flatMap((one) => {
+        const record = mine.has(one) ? deps.checkBacks.cancel(one) : null;
+        if (!record || pending().some(({ id }) => id === one)) return [];
+        deps.committed?.("cancelled", record);
+        return [one];
+      });
       if (!stopped.length) return json(res, 404, { error: `No check-back here has that id. ${listed()}` });
       return json(res, 200, { text: `Cancelled ${stopped.length === 1 ? "it" : `${stopped.length} check-backs`}. ${listed()}` });
     }
+    if (scope && !scope.allowsCreate) return json(res, 403, { error: "Setting a check-back requires an explicit request from the caller." });
     const note = body.note?.replace(/\s+/g, " ").trim() ?? "";
     if (!note || !body.when?.trim()) return json(res, 400, { error: `check_back needs both when and note. ${WHEN_HELP}` });
     const zone = validZone(deps.zone()) ? deps.zone() : "UTC";
@@ -86,11 +97,17 @@ export function createCheckBackToolRoutes(deps: CheckBackToolDeps): RouteHandler
     const when = parseWhen(body.when, at, zone);
     if (!when.ok) return json(res, 400, { error: when.error });
     const condition = body.if?.replace(/\s+/g, " ").trim();
-    const created = deps.checkBacks.create({ botId, threadId, note, ...(condition ? { condition } : {}), dueAt: when.at, zone, origin: deps.origin(), ownerLine: deps.ownerLine?.() });
+    const requestKey = scope ? createHash("sha256").update(JSON.stringify([scope.id, body.when.trim(), zone, note, condition])).digest("hex") : undefined;
+    const created = deps.checkBacks.create({ botId, threadId, note, ...(condition ? { condition } : {}), dueAt: when.at, zone, origin: deps.origin(), ownerLine: deps.ownerLine?.(), requestKey });
     if (!created.ok) return json(res, 409, { error: created.error });
-    const label = wallClockLabel(when.at, zone);
+    const stored = pending().find(({ id }) => id === created.record.id);
+    if (!stored || stored.dueAt !== created.record.dueAt || stored.zone !== zone || stored.note !== note.slice(0, NOTE_MAX)) {
+      return json(res, 409, { error: "The check-back outcome could not be verified. List the pending check-backs before retrying." });
+    }
+    deps.committed?.("created", stored);
+    const label = wallClockLabel(stored.dueAt, zone);
     return json(res, 201, {
-      text: `You will be woken here at ${label} (${zone}; ${new Date(when.at).toISOString()}), check-back id ${created.record.id}. A quiet line in this chat shows it, with Cancel. Tell the person in one short sentence and end your turn; do not wait or poll. ${zone === deps.zone() ? "" : "The person's zone could not be read, so UTC was used. "}`.trim(),
+      text: `You will be woken here at ${label} (${zone}; ${new Date(stored.dueAt).toISOString()}), check-back id ${stored.id}. A quiet line in this chat shows it, with Cancel. Tell the person in one short sentence and end your turn; do not wait or poll. ${zone === deps.zone() ? "" : "The person's zone could not be read, so UTC was used. "}`.trim(),
     });
   };
 }

@@ -1,4 +1,5 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { previousEventThread } from "./routine-same-conversation.ts";
 import { join } from "node:path";
@@ -1269,27 +1270,20 @@ describe("nextOccurrence", () => {
   });
 
   it("keeps elapsed cadence while honoring local windows across DST changes", () => {
-    const previousTimezone = process.env.TZ;
-    process.env.TZ = "America/New_York";
-    try {
-      const spring: RoutineSchedule = { type: "interval", everyMinutes: 30,
-        anchorAt: Date.parse("2026-03-08T06:00:00Z"), weekdays: [0],
-        window: { start: "01:30", end: "03:30" } };
-      expect(nextOccurrence(spring, Date.parse("2026-03-08T06:30:00Z")))
-        .toBe(Date.parse("2026-03-08T07:00:00Z"));
-      expect(nextOccurrence(spring, Date.parse("2026-03-08T07:00:00Z")))
-        .toBe(Date.parse("2026-03-15T05:30:00Z"));
-      const fall: RoutineSchedule = { type: "interval", everyMinutes: 30,
-        anchorAt: Date.parse("2026-11-01T04:00:00Z"), weekdays: [0],
-        window: { start: "01:00", end: "02:00" } };
-      expect(nextOccurrence(fall, Date.parse("2026-11-01T05:30:00Z")))
-        .toBe(Date.parse("2026-11-01T06:00:00Z"));
-      expect(nextOccurrence(fall, Date.parse("2026-11-01T06:30:00Z")))
-        .toBe(Date.parse("2026-11-08T06:00:00Z"));
-    } finally {
-      if (previousTimezone === undefined) delete process.env.TZ;
-      else process.env.TZ = previousTimezone;
-    }
+    const spring: RoutineSchedule = { type: "interval", everyMinutes: 30,
+      anchorAt: Date.parse("2026-03-08T06:00:00Z"), weekdays: [0],
+      window: { start: "01:30", end: "03:30" } };
+    const fall: RoutineSchedule = { type: "interval", everyMinutes: 30,
+      anchorAt: Date.parse("2026-11-01T04:00:00Z"), weekdays: [0],
+      window: { start: "01:00", end: "02:00" } };
+    const cases = [
+      [spring, "2026-03-08T06:30:00Z"], [spring, "2026-03-08T07:00:00Z"],
+      [fall, "2026-11-01T05:30:00Z"], [fall, "2026-11-01T06:30:00Z"],
+    ];
+    const moduleUrl = new URL("./routine-schedules.ts", import.meta.url).href;
+    const script = `import { nextOccurrence } from ${JSON.stringify(moduleUrl)}; console.log(JSON.stringify(${JSON.stringify(cases)}.map(([schedule, time]) => nextOccurrence(schedule, Date.parse(time)))));`;
+    const actual = execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: { ...process.env, TZ: "America/New_York" }, encoding: "utf8" });
+    expect(JSON.parse(actual)).toEqual(["2026-03-08T07:00:00Z", "2026-03-15T05:30:00Z", "2026-11-01T06:00:00Z", "2026-11-08T06:00:00Z"].map(Date.parse));
   });
 });
 
@@ -4148,10 +4142,10 @@ describe("turning a schedule back on, and a deleted bot's schedules", () => {
   const once = (at: number) => ({ name: "Reminder", prompt: "Remind me", botId: "maus-1", schedule: { type: "once" as const, at } });
 
   it("turns a paused schedule back on with its next occurrence", () => {
-    const h = harness(start);
+    const h = harness(new Date(2026, 7, 17, 8, 0, 0).getTime());
     const routine = h.manager.create({ name: "Daily", prompt: "Summarize", botId: "maus-1", schedule: { type: "daily", time: "09:00", weekdays: [0, 1, 2, 3, 4, 5, 6] } });
     expect(h.manager.update(routine.id, { enabled: false })).toMatchObject({ enabled: false, nextRunAt: null });
-    h.setNow(start + 3 * 60 * 60_000);
+    h.setNow(new Date(2026, 7, 17, 11, 0, 0).getTime());
     expect(h.manager.update(routine.id, { enabled: true })).toMatchObject({ enabled: true, nextRunAt: new Date(2026, 7, 18, 9, 0).getTime() });
   });
 

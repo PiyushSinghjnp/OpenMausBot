@@ -157,6 +157,7 @@ export interface LiveGeminiSession {
 export interface LiveGeminiTransport {
   type: "gemini";
   session: LiveGeminiSession;
+  narrationCheckpoint?: LiveNarrationCheckpoint;
   relayToken: string;
   /** Browser Gemini 4 call with correlated transcript and work receipts. */
   native?: true;
@@ -164,6 +165,22 @@ export interface LiveGeminiTransport {
    * the harness's `speech` commands and the bot's replies are spoken with the read-aloud voice. Only for a client that
    * asked for it (`verbatim` on POST /api/live/session). */
   verbatim?: true;
+}
+
+export interface LiveNarrationCheckpoint {
+  id: number;
+  request: string;
+  topic: string;
+  goal: "duration" | "content" | "until_stopped";
+  target?: number;
+  played: number;
+  language: string;
+  style: string;
+  revision: string;
+  continuity: string;
+  lastPassage: string;
+  lastPassageSeconds: number;
+  phase: "paused" | "completed" | "cancelled";
 }
 
 /** An ElevenLabs agent conversation the client opens itself: `signed_url` is a short-lived WebSocket URL ElevenLabs signed for
@@ -194,7 +211,8 @@ export type LiveFishRelayEvent =
   | { type: "voiceOutput"; segmentId: string; text: string }
   | { type: "spoke"; startMs: number; endMs: number }
   | { type: "delegate"; id: string; atMs: number; segmentId?: string }
-  | { type: "voiceQuery"; id: string; query: "status" | "recent" }
+  | { type: "voiceQuery"; id: string; query: "status" | "recent" | "recall" | "cancel" | "revise"; taskId?: string; workerId?: string; segmentId?: string; terms?: string }
+  | { type: "narrationCheckpoint"; checkpoint: LiveNarrationCheckpoint }
   | { type: "ended"; reason: string }
   | { type: "error"; code: string };
 

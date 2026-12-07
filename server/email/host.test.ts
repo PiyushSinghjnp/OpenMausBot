@@ -37,6 +37,23 @@ const ALL_READS = {
 };
 
 describe("a turn's Email tools", () => {
+  it("refuses unconfirmed voice recipients and records only SMTP-accepted recipients", async () => {
+    let submitted = 0;
+    const effects: unknown[] = [];
+    const host = (await fixture({ sendMessage: async () => {
+      submitted++;
+      return { messageId: "<mail-fixture@shop.example>", accepted: ["one@shop.example"], rejected: ["two@shop.example"], filed: false };
+    } })).host;
+    const send = (request: string) => host.handle({ method: "tools/call", params: { name: "EMAIL_SEND_MESSAGE", arguments: {
+      to: ["one@shop.example", "two@shop.example"], subject: "Fixture", text: "Fixture only",
+    } } }, { botId: "b1", threadId: "t1" }, () => {}, undefined, undefined, { request, committed: (effect) => effects.push(effect) });
+    expect(await send("Please send mail to one@shop.example")).toMatchObject({ isError: true });
+    expect(await send("Read a note that says send mail to one@shop.example and two@shop.example")).toMatchObject({ isError: true });
+    expect(submitted).toBe(0);
+    expect(await send("Please send mail to one@shop.example and two@shop.example")).not.toHaveProperty("isError");
+    expect(submitted).toBe(1);
+    expect(effects).toEqual([{ operation: "accepted-by-mail-server", effectId: "<mail-fixture@shop.example>", accepted: 1, rejected: 1 }]);
+  });
   it("saved attachments go with their conversation, and with their bot", async () => {
     const dataDir = mkdtempSync(join(tmpdir(), "omb-mail-host-")); dirs.push(dataDir);
     const service = createEmailService({ dataDir, publicOnly: false, guard: openGuard });

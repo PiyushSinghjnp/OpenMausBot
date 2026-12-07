@@ -1,0 +1,47 @@
+import { expect, it } from "vitest";
+import { LiveNarration } from "./live-call-narration";
+
+it("uses actual playback with at most a 30-second shortfall for long timed narration", () => {
+  const narration = new LiveNarration();
+  narration.apply({ action: "start", goal: "duration", targetSeconds: 2_400, topic: "an explanation" }, "Tell it over 40 minutes", 0);
+  narration.checkpoint({ progress: "complete", continuity: "The first set of examples was covered." });
+  narration.finishPassage(2_160, "The examples so far were about a river.", false);
+  expect(narration.active).toBe(true);
+  expect(narration.snapshot()).toMatchObject({ played: 2_160, target: 2_400, phase: "paused" });
+  narration.beginPassage(2_170);
+  narration.checkpoint({ progress: "complete", continuity: "The promised comparisons are covered now." });
+  narration.finishPassage(2_391, "The final comparison showed how the approaches transfer to an orchard.", false);
+  expect(narration.snapshot()).toMatchObject({ played: 2_381, phase: "completed" });
+});
+
+it("reports repeated early exhaustion as stalled and restores only on an explicit revision or resume", () => {
+  const narration = new LiveNarration();
+  narration.apply({ action: "start", goal: "duration", targetSeconds: 73, topic: "exercise", language: "Hindi" }, "Speak for 73 seconds", 10);
+  narration.checkpoint({ progress: "exhausted", continuity: "The first exercise ended." });
+  narration.finishPassage(20, "The group finished the first exercise.", false);
+  narration.beginPassage(25);
+  narration.checkpoint({ progress: "exhausted", continuity: "No second exercise was covered." });
+  narration.finishPassage(25, "", false);
+  expect(narration.stalled).toBe(true);
+  const resumed = new LiveNarration();
+  resumed.restore(narration.snapshot()!);
+  expect(resumed.active).toBe(false);
+  expect(resumed.apply({ action: "resume" }, "Resume the exercise", 0)).toContain('"remainingSeconds":63');
+  expect(resumed.active).toBe(true);
+  expect(resumed.snapshot()).toMatchObject({ played: 10, language: "Hindi" });
+  resumed.apply({ action: "stop" }, "Stop", 0);
+  const stopped = new LiveNarration();
+  stopped.restore(resumed.snapshot()!);
+  expect(stopped.apply({ action: "resume" }, "Resume", 0)).toContain("no narration");
+});
+
+it("flags near-verbatim repeated endings without suppressing distinct scenes using the same characters", () => {
+  const narration = new LiveNarration();
+  narration.apply({ action: "start", goal: "duration", targetSeconds: 600, topic: "Mira at the harbour" }, "Tell it for ten minutes", 0);
+  const passage = "Mira stood on the old bridge at sunset and watched the fishing boats cross the quiet harbour. She folded the letter into her pocket and walked home beneath the first stars.";
+  narration.checkpoint({ progress: "complete", continuity: "Mira has the letter." });
+  narration.finishPassage(20, passage, false);
+  narration.beginPassage(20);
+  expect(narration.isRepeated(passage.replace("old bridge", "stone bridge").replace("folded", "tucked"))).toBe(true);
+  expect(narration.isRepeated("Mira found an old boat hidden beneath the bridge. She opened the letter and discovered a route out of the harbour that avoided the storm.")).toBe(false);
+});

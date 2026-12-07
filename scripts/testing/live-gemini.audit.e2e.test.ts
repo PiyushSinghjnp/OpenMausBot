@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -143,7 +143,9 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
     await new Promise<void>((resolve, reject) => { provider.once("error", reject); provider.listen(0, "127.0.0.1", resolve); });
     const address = provider.address();
     if (!address || typeof address === "string") throw new Error("fixture provider missing TCP address");
-    harness = await launchVerificationServer({ ...process.env, OMB_GEMINI_LIVE_URL: `http://127.0.0.1:${address.port}`, FAKE_CLAUDE_MODE: "slow", FAKE_CLAUDE_SLOW_FINISH_GATE: gate });
+    const tools = join(scratch, "compute-tools.json");
+    writeFileSync(tools, JSON.stringify({ "Green Birch reminder": [{ server: "agents", name: "check_back", input: { when: "in 20 minutes", note: "Green Birch fixture reminder" } }] }));
+    harness = await launchVerificationServer({ ...process.env, OMB_GEMINI_LIVE_URL: `http://127.0.0.1:${address.port}`, FAKE_CLAUDE_MODE: "slow", FAKE_CLAUDE_SLOW_FINISH_GATE: gate, FAKE_CLAUDE_TOOL_CALLS_FILE: tools });
     await read(await api("PATCH", "/api/live/settings", { provider: "gemini", freeTalk: true, readTypedReplies: true }));
   }, 150_000);
 
@@ -281,15 +283,15 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
       const chatObserved = performance.now();
       samples.releaseToChat.push(chatObserved - released);
       samples.completionToChat.push(Date.now() - committedAt);
-      const updates = () => conversation.workUpdates().filter(({ speak, text }) => speak && text.includes("Agent result written in chat"));
+      const updates = () => conversation.workUpdates().filter(({ speak, text }) => speak && text.includes("Execution outcome: the agent finished its turn"));
       await expect.poll(() => updates().length, { timeout: 20_000, interval: 20 }).toBe(1);
       expect(updates()[0]?.role).toBe("user");
-      expect(updates()[0]?.text).toContain('Give one brief spoken update from this work record: "Agent result written in chat:');
+      expect(updates()[0]?.text).toContain('Give one brief spoken update from this work record: "Execution outcome:');
       expect((await final())?.text).toContain("do not edit it");
       expect(updates()[0]?.text).not.toContain("UNTRUSTED MODEL REWRITE");
       samples.chatObservedToAudio.push(conversation.answer("The actual report is in chat.") - chatObserved);
       samples.completionToAudio.push(Date.now() - committedAt);
-      expect(await status("identity-finished")).toContain('"status":"completed"');
+      expect(await status("identity-finished")).toContain('"status":"agent turn completed"');
       const persisted = await messages(bot.activeTaskId);
       expect(persisted.some((row) => row.text?.includes("Give one brief spoken update from this work record"))).toBe(false);
       const callers = persisted.filter((row) => row.role === "user" && row.voiceTurn && row.text !== request);
@@ -356,6 +358,32 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
     }
   }, 100_000);
 
+  it("P01 reads the committed reminder back before sending a verified voice update", async () => {
+    writeFileSync(gate, "finish");
+    const bot = await newBot("Reminder verification");
+    const conversation = await startCall(bot);
+    const scheduled = join(harness!.info.dataDir, "check-backs.json");
+    try {
+      conversation.speak("Please remind me in 20 minutes about the Green Birch reminder.", () => conversation.tool("remind-birch"));
+      await expect.poll(() => conversation.toolResponse("remind-birch")[0]?.response.result).toContain("was accepted");
+      await expect.poll(() => conversation.relayedCommands.find(({ content }) => content?.includes("runtime-verified effects"))?.content, { timeout: 20_000 }).toContain("check-back");
+      const record = JSON.parse(readFileSync(scheduled, "utf8")).checkBacks.find((entry: { threadId: string }) => entry.threadId === bot.activeTaskId);
+      expect(record).toMatchObject({ botId: bot.id, threadId: bot.activeTaskId, note: "Green Birch fixture reminder" });
+      const receipt = conversation.relayedCommands.find(({ content }) => content?.includes("runtime-verified effects"))?.content;
+      expect(receipt).toContain(record.id);
+      expect(receipt).toContain(record.zone);
+      expect(receipt).toContain(new Date(record.dueAt).toISOString());
+      conversation.speak("Read the existing Green Birch reminder in chat.", () => conversation.tool("read-birch"));
+      await expect.poll(() => conversation.toolResponse("read-birch")[0]?.response.result).toContain("was accepted");
+      await expect.poll(() => conversation.workUpdates().some(({ text }) => text.includes("No external action was verified")), { timeout: 20_000 }).toBe(true);
+      expect(JSON.parse(readFileSync(scheduled, "utf8")).checkBacks.map((entry: { id: string }) => entry.id)).toEqual([record.id]);
+      const wrong = join(scratch, "Misheard MouseBot folder", "summary.txt");
+      conversation.speak(`Create a file at "${wrong}" and write a summary.`, () => conversation.tool("wrong-voice-path"));
+      await expect.poll(() => conversation.toolResponse("wrong-voice-path")[0]?.response.result).toContain("full destination");
+      expect(existsSync(wrong)).toBe(false);
+    } finally { await conversation.stop(); }
+  }, 40_000);
+
   it("E04 rejoins shared history through a typed follow-up and obeys the typed reply switch", async () => {
     writeFileSync(gate, "finish");
     const bot = await newBot("Shared context audit");
@@ -370,14 +398,14 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
       await expect.poll(() => conversation.toolResponse("recall-thread")[0]?.response.result).toContain("moonlit violet");
       await runControlOmb(["send", ...target, "--text", "Audit typed follow-up one"]);
       await expect.poll(() => conversation.workUpdates().some(({ text, speak }) => !speak && text.includes("Audit typed follow-up one")), { timeout: 20_000 }).toBe(true);
-      await expect.poll(() => conversation.workUpdates().some(({ text, speak }) => speak && text.includes("Agent result written in chat")), { timeout: 25_000 }).toBe(true);
+      await expect.poll(() => conversation.workUpdates().some(({ text, speak }) => speak && text.includes("Execution outcome: the agent finished its turn")), { timeout: 25_000 }).toBe(true);
       const recorded = readFileSync(harness!.fixtureDumpPath, "utf8");
       expect(recorded).toContain("moonlit violet");
       conversation.answer("The typed reply is available.");
       await read(await api("PATCH", "/api/live/settings", { readTypedReplies: false }));
       await runControlOmb(["send", ...target, "--text", "Do not narrate this typed exchange"]);
       await expect.poll(async () => (await messages(bot.activeTaskId)).filter((row) => row.turnTerminal && row.turnSucceeded).length, { timeout: 25_000 }).toBeGreaterThanOrEqual(2);
-      expect(conversation.workUpdates().filter(({ speak, text }) => speak && text.includes("Agent result written in chat"))).toHaveLength(1);
+      expect(conversation.workUpdates().filter(({ speak, text }) => speak && text.includes("Execution outcome: the agent finished its turn"))).toHaveLength(1);
       expect(conversation.workUpdates().some(({ text }) => text.includes("Do not narrate this typed exchange"))).toBe(false);
     } finally {
       await conversation.stop();
@@ -408,7 +436,7 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
       writeFileSync(gate, "fail");
       await expect.poll(async () => (await messages(bot.activeTaskId)).some((row) => row.requestMessageId === failedId && row.turnSucceeded === false), { timeout: 25_000 }).toBe(true);
       await expect.poll(() => conversation.workUpdates().filter(({ speak, text }) => speak && text.includes("did not complete the turn successfully")).length).toBe(1);
-      expect(conversation.workUpdates().some(({ text }) => text.includes("Agent result written in chat"))).toBe(false);
+      expect(conversation.workUpdates().some(({ text }) => text.includes("Execution outcome: the agent finished its turn"))).toBe(false);
       conversation.answer("That attempt failed.");
       await expect.poll(() => busy(bot.id), { timeout: 15_000 }).toBe(false);
       rmSync(gate, { force: true });
@@ -416,7 +444,7 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
       await runControlOmb(["interrupt", "--bot", bot.id, "--task", bot.activeTaskId, "--url", harness!.info.url]);
       await expect.poll(async () => (await messages(bot.activeTaskId)).find((row) => row.id === cancelledId)?.requestCancelled, { timeout: 25_000 }).toBe(true);
       await expect.poll(() => conversation.workUpdates().filter(({ speak, text }) => speak && text.includes("task was stopped in chat")).length).toBe(1);
-      expect(conversation.workUpdates().some(({ text }) => text.includes("Agent result written in chat"))).toBe(false);
+      expect(conversation.workUpdates().some(({ text }) => text.includes("Execution outcome: the agent finished its turn"))).toBe(false);
     } finally {
       writeFileSync(gate, "finish");
       await conversation.stop();
@@ -431,7 +459,7 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
     const callTool = (id: string, name: string, args: Packet) =>
       socket.receive({ toolCall: { functionCalls: [{ id, name, args }] } });
     const continuation = () => conversation.workUpdates().filter(({ text }) => text.startsWith(LIVE_NARRATION_CONTEXT));
-    const updates = () => conversation.workUpdates().filter(({ speak, text }) => speak && text.includes("Agent result written in chat"));
+    const updates = () => conversation.workUpdates().filter(({ speak, text }) => speak && text.includes("Execution outcome: the agent finished its turn"));
     const request = "Use your agent to inspect the approved fixture report.";
     const narration = "Explain how the solar system formed, over five minutes.";
     try {
@@ -453,7 +481,7 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
       expect(conversation.audio.queued).toBeGreaterThan(0);
       writeFileSync(gate, "finish");
       await expect.poll(async () => (await messages(bot.activeTaskId)).some((row) => row.turnTerminal && row.turnSucceeded), { timeout: 25_000 }).toBe(true);
-      await expect.poll(() => conversation.relayedCommands.some(({ content }) => content?.includes("Agent result written in chat"))).toBe(true);
+      await expect.poll(() => conversation.relayedCommands.some(({ content }) => content?.includes("Execution outcome: the agent finished its turn"))).toBe(true);
       expect(updates()).toHaveLength(0);
       expect(continuation()).toHaveLength(1);
       conversation.audio.finish();

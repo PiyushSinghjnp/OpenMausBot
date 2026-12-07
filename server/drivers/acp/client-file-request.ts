@@ -3,6 +3,8 @@ import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
 import { resolveAcpClientPath } from "./client-path.ts";
+import { authorizeVoiceWrite } from "../../live-file-scope.ts";
+import { writeFileAtomic } from "../../atomic.ts";
 
 const CLIENT_FILE_MAX_BYTES = 8 * 1024 * 1024;
 
@@ -12,12 +14,15 @@ export async function answerClientFileRequest(msg: any, context: {
   enabled: boolean;
   /** Server-owned directories a read may also reach; writes stay inside `cwd`. */
   readRoots: () => readonly string[] | undefined;
+  voiceWrite?: { targets: readonly string[]; verified(path: string, toolCallId: string): void };
 }): Promise<void> {
   const { send } = context;
   try {
     if (!context.enabled) throw new Error("Client file access is disabled.");
     const params = msg.params ?? {};
-    const path = await resolveAcpClientPath(params.path, context.cwd, msg.method === "fs/read_text_file" ? context.readRoots() : undefined);
+    const reading = msg.method === "fs/read_text_file";
+    const path = !reading && context.voiceWrite ? await authorizeVoiceWrite(params.path, context.cwd, context.voiceWrite.targets)
+      : await resolveAcpClientPath(params.path, context.cwd, reading ? context.readRoots() : undefined);
     if (msg.method === "fs/read_text_file") {
       const info = await stat(path);
       if (!info.isFile() || info.size > CLIENT_FILE_MAX_BYTES) {
@@ -42,8 +47,15 @@ export async function answerClientFileRequest(msg: any, context: {
     if (typeof params.content !== "string" || Buffer.byteLength(params.content) > CLIENT_FILE_MAX_BYTES) {
       throw new Error(`ACP can only write text files under ${CLIENT_FILE_MAX_BYTES} bytes.`);
     }
-    await mkdir(dirname(path), { recursive: true });
-    await writeFile(path, params.content, "utf8");
+    if (context.voiceWrite) {
+      writeFileAtomic(path, params.content, { mode: 0o600 });
+      const checked = await authorizeVoiceWrite(path, context.cwd, context.voiceWrite.targets);
+      if (await readFile(checked, "utf8") !== params.content) throw new Error("The write outcome is uncertain. Inspect the destination before retrying.");
+      context.voiceWrite.verified(checked, String(msg.id));
+    } else {
+      await mkdir(dirname(path), { recursive: true });
+      await writeFile(path, params.content, "utf8");
+    }
     send({ jsonrpc: "2.0", id: msg.id, result: {} });
   } catch (error) {
     send({

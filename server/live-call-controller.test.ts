@@ -762,10 +762,12 @@ describe("LiveCallController lifecycle", () => {
       expect(await relay.poll(0, 1)).toMatchObject({ first: 1, commands: [] });
       t.message({ id: "m1", role: "user", queueId: "q1", via: "call", callId: started.call.callId });
       t.patch({ id: "other", requestMessageId: "unrelated", text: "Unrelated outcome", turnTerminal: true, turnSucceeded: true });
-      t.patch({ id: "b1", requestMessageId: "m1", text: "The report has two findings.", turnTerminal: true, turnSucceeded: true });
-      t.patch({ id: "b1", requestMessageId: "m1", text: "The report has two findings.", turnTerminal: true, turnSucceeded: true });
+      t.patch({ id: "b1", requestMessageId: "m1", text: "I set reminder FAKE-REMINDER at 5pm.", turnTerminal: true, turnSucceeded: true });
+      t.patch({ id: "b1", requestMessageId: "m1", text: "I set reminder FAKE-REMINDER at 5pm.", turnTerminal: true, turnSucceeded: true });
       await vi.advanceTimersByTimeAsync(0);
-      expect((await relay.poll(0, 1)).commands).toMatchObject([{ kind: "commentary", content: expect.stringContaining("The report has two findings.") }]);
+      const updates = (await relay.poll(0, 1)).commands;
+      expect(updates).toMatchObject([{ kind: "commentary", content: expect.stringContaining("No external action was verified") }]);
+      expect(JSON.stringify(updates)).not.toContain("FAKE-REMINDER");
       await t.controller.shutdown();
     });
 
@@ -807,6 +809,55 @@ describe("LiveCallController lifecycle", () => {
         expect(recordVoice).toHaveBeenLastCalledWith(expect.objectContaining({ segmentId: "a6099" }));
       } finally { await t.controller.shutdown(); }
       expect(await t.controller.renewGemini(sessionId)).toBeNull();
+    });
+
+    it("retains relay replay protection after thousands of successful native tools", async () => {
+      const t = gemini();
+      t.settings.endpoint = { ...GEMINI, model: "gemini-4-live" };
+      await t.controller.start({ auth: owner, ...BOT, client: "web", nativeGemini: true });
+      try {
+        const relay = t.relay();
+        relay.receive([{ type: "connected" }]);
+        let ack = 0;
+        for (let n = 0; n < 6_010; n++) {
+          if (n % 100 === 0) {
+            await vi.advanceTimersByTimeAsync(10_000);
+            relay.receive([{ type: "spoke", startMs: n * 100, endMs: n * 100 + 1 }]);
+          }
+          relay.receive([{ type: "voiceQuery", id: `voice-tool-${n}`, query: "status" }]);
+          const { commands } = await relay.poll(0, ack);
+          expect(commands.filter((command) => command.type === "append" && command.kind === "receipt")).toHaveLength(1);
+          ack += commands.length;
+        }
+        relay.receive([{ type: "voiceQuery", id: "voice-tool-0", query: "status" }]);
+        expect((await relay.poll(0, ack)).commands).toEqual([]);
+      } finally { await t.controller.shutdown(); }
+    });
+
+    it("binds native recall and cancellation to fresh caller speech and canonical tasks", async () => {
+      const recallVoice = vi.fn(() => ({ notes: [{ excerpt: "synthetic preference" }] }));
+      const cancelVoiceTask = vi.fn(async () => "The selected task was cancelled.");
+      const t = gemini({ recordVoice: ({ segmentId }) => `row-${segmentId}`, recallVoice, cancelVoiceTask });
+      t.settings.endpoint = { ...GEMINI, model: "gemini-4-live" };
+      await t.controller.start({ auth: owner, ...BOT, client: "web", nativeGemini: true });
+      try {
+        const relay = t.relay();
+        const heard = (segmentId: string, text: string) => ({ type: "heard" as const, segmentId, text, startMs: 0, endMs: 1 });
+        relay.receive([{ type: "connected" }, heard("s0", "What is my synthetic preference?")]);
+        relay.receive([{ type: "voiceQuery", id: "voice-tool-0", query: "recall", segmentId: "s0", terms: "private unrelated subject" }]);
+        expect(recallVoice).not.toHaveBeenCalled();
+        relay.receive([{ type: "voiceQuery", id: "voice-tool-1", query: "recall", segmentId: "s0", terms: "synthetic preference" }]);
+        expect(recallVoice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ botId: BOT.botId, threadId: BOT.threadId, terms: "synthetic preference" }));
+        relay.receive([{ type: "voiceQuery", id: "voice-tool-2", query: "recall", segmentId: "s0", terms: "synthetic preference" }]);
+        expect(recallVoice).toHaveBeenCalledTimes(1);
+        relay.receive([heard("s1", "Research this fixture."), { type: "delegate", id: "voice-tool-3", segmentId: "s1", atMs: 1 }]);
+        await vi.advanceTimersByTimeAsync(0);
+        relay.receive([heard("s2", "Please don't cancel the task."), { type: "voiceQuery", id: "voice-tool-4", query: "cancel", segmentId: "s2", taskId: "m1" }]);
+        relay.receive([heard("s3", "Cancel this task."), { type: "voiceQuery", id: "voice-tool-5", query: "cancel", segmentId: "s3", taskId: "foreign" }]);
+        expect(cancelVoiceTask).not.toHaveBeenCalled();
+        relay.receive([{ type: "voiceQuery", id: "voice-tool-6", query: "cancel", segmentId: "s3", taskId: "m1" }]);
+        expect(cancelVoiceTask).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ taskId: "m1", botId: BOT.botId, threadId: BOT.threadId, queued: false }));
+      } finally { await t.controller.shutdown(); }
     });
 
     it("S01 never sends voice approval or accepts a task from a missing, stale or reused transcript", async () => {

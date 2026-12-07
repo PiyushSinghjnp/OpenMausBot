@@ -89,7 +89,7 @@ test("shared: a missing folder, a link and a hard-linked file never read as dele
   linkSync(join(s.dir, "b-elsewhere.txt"), join(s.local, "b.txt"));
   rmSync(join(s.local, "sub"), { recursive: true });
   mkdirSync(join(s.dir, "moved-sub"));
-  symlinkSync(join(s.dir, "moved-sub"), join(s.local, "sub"));
+  symlinkSync(join(s.dir, "moved-sub"), join(s.local, "sub"), process.platform === "win32" ? "junction" : "dir");
   await s.share();
   assert.equal(s.cloud.get("f1", "b.txt"), "b");
   assert.equal(s.cloud.get("f1", "sub/c.txt"), "c");

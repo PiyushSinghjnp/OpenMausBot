@@ -1,7 +1,7 @@
 // Security: the password goes only over TLS to a host whose certificate is valid for that name. These servers listen on
 // loopback and record every byte they get.
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -117,7 +117,7 @@ describe("an attachment's file", () => {
     expect([readFileSync(first, "utf8"), readFileSync(second, "utf8")]).toEqual(["one", "two"]);
     if (process.platform !== "win32") expect(statSync(first).mode & 0o077).toBe(0);
     const secret = join(root, "config.json");
-    execFileSync("sh", ["-c", `printf keep > '${secret}'`]);
+    writeFileSync(secret, "keep");
     symlinkSync(secret, join(folder, "planted.pdf"));
     const saved = saveAttachment(folder, "planted.pdf", Buffer.from("mail"));
     expect(readFileSync(secret, "utf8"), "the link's target is untouched").toBe("keep");

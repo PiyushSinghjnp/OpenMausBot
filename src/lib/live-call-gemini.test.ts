@@ -514,7 +514,9 @@ describe("native Gemini 4 speech", () => {
       t.socket().receive({ serverContent: { ...audio, outputTranscription: { text: "The first answer" } } });
       t.audio().mic!(new Int16Array([1, 2]).buffer);
       expect(t.socket().sent.at(-1)).toHaveProperty("realtimeInput.audio");
-      t.socket().receive({ voiceActivity: { type: "ACTIVITY_START" }, serverContent: { interrupted: true, inputTranscription: { text: "Wait" } } });
+      t.socket().receive({ voiceActivity: { type: "ACTIVITY_START" } });
+      expect(t.audio().idle()).toBe(true);
+      t.socket().receive({ serverContent: { interrupted: true, inputTranscription: { text: "Wait" } } });
       t.socket().receive({ serverContent: { ...audio, turnComplete: true, outputTranscription: { text: "stale answer" } } });
       expect(t.audio().played).toEqual([4]);
       expect(t.callbacks.onAgentAudioChunk).toHaveBeenCalledTimes(1);
@@ -528,6 +530,33 @@ describe("native Gemini 4 speech", () => {
       expect(t.callbacks.onAgentResponseFinal).toHaveBeenCalledExactlyOnceWith({ segmentId: "a1", text: "New answer" });
     } finally {
       await session.end();
+    }
+  });
+
+  it("holds incomplete spoken work through a brief hesitation without delaying a complete request", async () => {
+    vi.useFakeTimers();
+    const t = harness({ native: true });
+    const session = await t.connect();
+    try {
+      const receive = (text: string, id: string) => {
+        t.socket().receive({ voiceActivity: { type: "ACTIVITY_START" }, serverContent: { inputTranscription: { text } } });
+        t.socket().receive({ toolCall: { functionCalls: [{ id, name: FISH_DELEGATE_TOOL }] } });
+        t.socket().receive({ voiceActivity: { type: "ACTIVITY_END" } });
+      };
+      receive("Research the schedule and", "first");
+      await vi.advanceTimersByTimeAsync(600);
+      expect(t.delegate).not.toHaveBeenCalled();
+      t.socket().receive({ voiceActivity: { type: "ACTIVITY_START" }, serverContent: { inputTranscription: { text: " compare the next two dates." } } });
+      t.socket().receive({ voiceActivity: { type: "ACTIVITY_END" } });
+      await vi.advanceTimersByTimeAsync(401);
+      expect(t.delegate).toHaveBeenCalledTimes(1);
+      expect(t.callbacks.onUserTranscript).toHaveBeenLastCalledWith({ segmentId: "s0", final: true, text: "Research the schedule and compare the next two dates." });
+      receive("Look up the next flight.", "second");
+      await vi.advanceTimersByTimeAsync(401);
+      expect(t.delegate).toHaveBeenCalledTimes(2);
+    } finally {
+      await session.end();
+      vi.useRealTimers();
     }
   });
 

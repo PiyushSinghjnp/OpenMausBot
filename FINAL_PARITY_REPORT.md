@@ -1,5 +1,9 @@
 # Final Dots parity report
 
+## Incremental upgrade qualification
+
+The development branch adds verified execution receipts, a scoped spoken file boundary, scheduler read-back, task and app-managed worker status and controls, bounded voice memory lookup, and durable paused narration recovery. This changes the current source findings for E05, C04, C10, P01, V04, V05, A06–A08, M06, S09 and S10. Historical scores below remain tied to the original real-world runs. The new automated evidence and remaining gaps are recorded separately. [Incremental implementation report](NEXT_IMPLEMENTATION_REPORT.md) · [Test results](TEST_RESULTS.md)
+
 Evidence paths outside this repository identify artifacts kept in the local audit workspace. The reports record the results and procedures.
 
 **Partial capability parity.** The actual desktop socket used `models/gemini-4-live`. Real prerecorded-input calls delivered natural conversation, language switching, scoped model and task responses, shared chat history and selected-agent delegation. The installed configuration remains local and uses the selected OpenCode/DeepSeek compute path. ChatGPT Dots independently hosts a cloud computer and coordinates background work across configured channels. [OpenAI product description](https://openai.com/index/introducing-dots/) · Real call setup (`../.dots-audit/evidence/natural-call.json`)

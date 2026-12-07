@@ -8,6 +8,7 @@ import { LIVE_STANDBY_IDLE_SECONDS_MAX, LIVE_STANDBY_IDLE_SECONDS_MIN } from "..
 import { LiveCallBusyError, type LiveCallController } from "../live-call-controller.ts";
 import { LIVE_CODEX_REFUSAL } from "../live-access.ts";
 import { RELAY_POLL_MS } from "../live-fish.ts";
+import { narrationCheckpointSchema } from "../live-narration-checkpoints.ts";
 import { PASS, type RouteContext, type RouteHandler } from "./table.ts";
 
 export interface LiveRouteDeps {
@@ -35,7 +36,7 @@ const sessionBody = z.object({
   nativeGemini: z.literal(true).optional(),
 }).strict();
 const endBody = z.object({ callId: z.string().min(1).max(120) }).strict();
-const relayMs = z.number().finite().min(0).max(86_400_000);
+const relayMs = z.number().finite().min(0).max(Number.MAX_SAFE_INTEGER);
 const segmentId = z.string().regex(/^[\w.:-]{1,80}$/);
 const relayEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("connected") }).strict(),
@@ -43,7 +44,9 @@ const relayEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("voiceOutput"), segmentId, text: z.string().min(1).max(2_000) }).strict(),
   z.object({ type: z.literal("spoke"), startMs: relayMs, endMs: relayMs }).strict(),
   z.object({ type: z.literal("delegate"), id: z.string().regex(/^[\w.:-]{1,120}$/), atMs: relayMs, segmentId: segmentId.optional() }).strict(),
-  z.object({ type: z.literal("voiceQuery"), id: z.string().regex(/^[\w.:-]{1,120}$/), query: z.enum(["status", "recent"]) }).strict(),
+  z.object({ type: z.literal("voiceQuery"), id: z.string().regex(/^[\w.:-]{1,120}$/), query: z.enum(["status", "recent", "recall", "cancel", "revise"]),
+    taskId: segmentId.optional(), workerId: segmentId.optional(), segmentId: segmentId.optional(), terms: z.string().trim().min(3).max(160).optional() }).strict(),
+  z.object({ type: z.literal("narrationCheckpoint"), checkpoint: narrationCheckpointSchema }).strict(),
   z.object({ type: z.literal("ended"), reason: z.string().regex(/^[a-z_]{0,40}$/) }).strict(),
   z.object({ type: z.literal("error"), code: z.string().regex(/^[\w.-]{1,40}$/) }).strict(),
 ]);
@@ -51,8 +54,8 @@ const relayBody = z.object({
   sessionId: z.string().min(1).max(200),
   token: z.string().min(1).max(200),
   events: z.array(relayEvent).max(20).optional(),
-  from: z.number().int().min(0).max(1_000_000).optional(),
-  ack: z.number().int().min(0).max(1_000_000).optional(),
+  from: z.number().int().min(0).optional(),
+  ack: z.number().int().min(0).optional(),
   renew: z.literal(true).optional(),
   wait: z.boolean().optional(),
 }).strict();

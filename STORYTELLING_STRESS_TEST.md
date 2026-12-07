@@ -1,5 +1,7 @@
 # Storytelling stress test
 
+The incremental upgrade uses virtual playback. A 40-minute target remains active after 36 minutes and reaches completion inside a capped tolerance. A repeated early exhaustion is treated as a stall. Simulated speech verifies scoped storage, explicit resume, cancellation and replay after the old event ceiling. Historical real recordings below retain their original evidence and were not repeated for this upgrade. [Incremental timing](PERFORMANCE_REPORT.md)
+
 Evidence paths outside this repository identify artifacts kept in the local audit workspace. The reports record the results and procedures.
 
 The application tracks time actually played by the browser. A test tap branches real output into a silent Web Audio recorder. WAV file length includes pauses. The signal metric counts 1,024-sample blocks whose peak exceeded 0.012, so its value differs from played PCM and listener-perceived voiced duration. Test watchdogs bound lab runs only. The audit added no application duration presets or maximum. [Narration controller](src/lib/live-call-narration.ts) · Actual PCM capture runner (`../.dots-audit/desktop.mjs`)
