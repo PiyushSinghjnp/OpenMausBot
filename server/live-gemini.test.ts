@@ -76,7 +76,8 @@ describe("a Gemini Live call's token", () => {
     const fetchImpl = fakeGemini();
     const endpoint = geminiLiveEndpoint({}, "gemini-4-live");
     const session = await createGeminiLiveSession({ key: "fixture-key", endpoint, voice: "Puck", bot: { name: "Rigel" },
-      history: [{ role: "user", text: "We were talking about the Moon." }], cloudHome: false, nativeGemini: true, fetchImpl });
+      history: [{ role: "user", text: "We were talking about the Moon." }], cloudHome: false, nativeGemini: true, fetchImpl,
+      voiceModels: { nextTask: "OpenCode · DeepSeek Flash" } });
     const body = JSON.parse(String(fetchImpl.mock.calls[0]![1]!.body));
     expect(session.model).toBe("models/gemini-4-live");
     expect(body.uses).toBe(1);
@@ -95,6 +96,10 @@ describe("a Gemini Live call's token", () => {
     expect(body.bidiGenerateContentSetup.contextWindowCompression).toEqual({ slidingWindow: {} });
     expect(session.resume_expires_at).toBe(body.expireTime);
     expect(body.bidiGenerateContentSetup.systemInstruction.parts[0].text).toContain("We were talking about the Moon.");
+    expect(body.bidiGenerateContentSetup.systemInstruction.parts[0].text).toContain('"voiceModel":"gemini-4-live","modelForNewChatWork":"OpenCode · DeepSeek Flash"');
+    expect(body.bidiGenerateContentSetup.systemInstruction.parts[0].text).toContain("call get_task_status before speaking, wait for its result");
+    expect(body.bidiGenerateContentSetup.tools[0].functionDeclarations[0].description).toContain("reminders, scheduled work");
+    expect(body.bidiGenerateContentSetup.systemInstruction.parts[0].text).toContain("stop a routine, use delegate.");
     expect(JSON.stringify(session)).not.toContain("fixture-key");
   });
 

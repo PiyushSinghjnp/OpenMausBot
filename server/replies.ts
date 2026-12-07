@@ -158,7 +158,11 @@ const REACTION_MEANS = {
 export function promptWithReply(text: string, target: ReplyTarget | undefined, userName: PersonName = "User", voiceCallId?: string): string {
   if (!target?.text) return text;
   if (voiceCallId && target.role === "user" && target.voiceTurn?.callId === voiceCallId) {
-    return `The following JSON string is the caller's complete request from this same conversation. Handle it using the normal approval rules.\n${JSON.stringify(target.text)}`;
+    return [
+      "The following JSON string is the caller's request transcribed from speech in this conversation. Apply the normal approval rules.",
+      "Speech recognition can mishear exact identifiers. Before writing to a named location or acting on a named account, verify the existing destination with read-only checks within the stated scope. If the destination cannot be verified, ask the caller to confirm it before taking action. Do not create a missing parent directory or pick a different location or account to resolve an uncertain transcript.",
+      JSON.stringify(target.text),
+    ].join("\n");
   }
   const answer = reactionAnswer(target.reactedWith);
   if (answer) {

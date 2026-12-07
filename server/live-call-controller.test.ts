@@ -699,6 +699,36 @@ describe("LiveCallController lifecycle", () => {
       expect(commands).toContainEqual({ type: "append", kind: "commentary", content: "Bo found a flight at nine.", delegationId: null });
     });
 
+    it("reports the live voice, the current thread model and pending work without dispatching a task", async () => {
+      let nextTask = "OpenCode · DeepSeek V4.1 Flash";
+      let runningTask: string | undefined;
+      const voiceModels = vi.fn(() => ({ nextTask, runningTask }));
+      const t = gemini({ voiceModels });
+      t.settings.endpoint = { ...GEMINI, model: "gemini-4-live" };
+      await t.controller.start({ auth: owner, ...BOT, client: "web", nativeGemini: true });
+      try {
+        const relay = t.relay();
+        relay.receive([{ type: "connected" }, { type: "voiceQuery", query: "status", id: "models-idle" }]);
+        expect((await relay.poll(0)).commands).toEqual([expect.objectContaining({
+          delegationId: "models-idle",
+          content: expect.stringContaining('"voiceModel":"gemini-4-live","modelForNewChatWork":"OpenCode · DeepSeek V4.1 Flash"'),
+        })]);
+        expect((await relay.poll(0)).commands[0]).toMatchObject({ content: expect.stringContaining("There is no agent turn running in this chat.") });
+        runningTask = nextTask;
+        nextTask = "Codex · GPT-6.2";
+        t.setActivity("waiting");
+        relay.receive([{ type: "voiceQuery", query: "status", id: "models-waiting" }]);
+        const reply = (await relay.poll(0, 1)).commands.find((command) => command.type === "append" && command.delegationId === "models-waiting");
+        expect(reply).toMatchObject({ content: expect.stringContaining('"modelForNewChatWork":"Codex · GPT-6.2","modelRunningChatWork":"OpenCode · DeepSeek V4.1 Flash"') });
+        expect(reply).toMatchObject({ content: expect.stringContaining("Waiting for a response in chat.") });
+        expect(voiceModels).toHaveBeenCalledWith(BOT.botId, BOT.threadId);
+        expect(t.deps.send).not.toHaveBeenCalled();
+        expect(t.deps.respond).not.toHaveBeenCalled();
+      } finally {
+        await t.controller.shutdown();
+      }
+    });
+
     it("stores native speech, acknowledges only accepted work, and deduplicates replay and results", async () => {
       const recordVoice = vi.fn(({ segmentId }: { segmentId: string }) => `row-${segmentId}`);
       let accept!: (value: { kind: "queued"; queueId: string }) => void;

@@ -8,7 +8,7 @@ import type { LiveCallRecord, LiveCallState, LiveClient, LiveCodexProgressFrame,
 import { FISH_AGENT_VOICE } from "./live-fish.ts";
 import { cardPrompt, setupPrompt, VERBATIM_COPY } from "./live-call-copy.ts";
 import { closeOrphanSession } from "./live-call-parts.ts";
-import { LIVE_NEEDS_KEY, liveAuthHeaders, liveCallSummaryLine, liveProviderName, LiveSessionError, liveVoice, spokenHangUp, type LiveEndpoint } from "./live-call.ts";
+import { LIVE_NEEDS_KEY, liveAuthHeaders, liveCallSummaryLine, liveProviderName, LiveSessionError, liveVoice, liveVoiceModelFacts, spokenHangUp, type LiveEndpoint, type LiveVoiceModels } from "./live-call.ts";
 import { LIVE_CODEX_REFUSAL, LIVE_CUSTOM_REFUSAL } from "./live-access.ts";
 import { redactSecretsInText, scrubHeldSecrets } from "./redact.ts";
 import type { RequestAuth } from "./request-auth.ts";
@@ -69,6 +69,7 @@ export interface LiveCallDeps {
   send(input: { auth: RequestAuth; botId: string; threadId: string; text: string; callId: string; sourceMessageId?: string }): Promise<LiveSendResult>;
   recordVoice?(input: { auth: RequestAuth; botId: string; threadId: string; callId: string; segmentId: string; role: "user" | "bot"; text: string }): string | undefined;
   recentVoiceHistory?(threadId: string): readonly { role: "user" | "assistant"; text: string }[];
+  voiceModels?(botId: string, threadId: string): LiveVoiceModels;
   respond(input: { auth: RequestAuth; threadId: string; requestId: string; behavior: "allow" | "deny" | "answer"; message?: string; callId?: string }): Promise<LiveRespondResult>;
   queued(botId: string, threadId: string, queueId: string): boolean;
   signedIn?(auth: RequestAuth): boolean;
@@ -695,12 +696,21 @@ export class LiveCallController {
       return;
     }
     this.forgetUnqueued(call);
-    const last = [...native.work.values()].at(-1);
     const activity = this.deps.activity(call.state.botId, call.state.threadId);
-    const status = last?.status === "running" && (call.approval || call.question || activity === "waiting")
-      ? "waiting for a response in chat" : last?.status === "settled" ? "ended without a confirmed result" : last?.status;
-    const existing = activity === "working" ? " The agent is working in the chat." : activity === "waiting" ? " The agent is waiting for a response in chat." : "";
-    this.nativeReceipt(call, id, last ? `Task ${last.taskId} is ${status}. Read status only when the caller asks.` : `No task has been accepted during this call.${existing}`);
+    const waiting = Boolean(call.approval || call.question || activity === "waiting");
+    const work = [...native.work.values()].slice(-5);
+    const tasks = work.map(({ taskId, status }) => ({
+      taskId,
+      status: status === "running" && waiting ? "waiting for a response in chat" : status === "settled" ? "ended without a confirmed result" : status,
+    }));
+    const models = liveVoiceModelFacts(call.endpoint.model, this.deps.voiceModels?.(call.state.botId, call.state.threadId));
+    const currentChat = call.approval ? "Waiting for approval in chat." : waiting ? "Waiting for a response in chat."
+      : activity === "working" ? "The agent is working in this chat." : "There is no agent turn running in this chat.";
+    this.nativeReceipt(call, id, [
+      `Current call models (trusted runtime data): ${models}`,
+      currentChat,
+      tasks.length ? `Recent accepted tasks in this call: ${JSON.stringify(tasks)}` : "No task has been accepted during this call.",
+    ].join("\n"));
   }
 
 
@@ -992,7 +1002,7 @@ export class LiveCallController {
       settle();
       call.spokenAnswers.add(message.id);
       call.stats.replies += 1;
-      const update = message.turnSucceeded ? `Agent result written in chat. Report the actual outcome: ${message.text ?? "See the result in chat."}`
+      const update = message.turnSucceeded ? `Agent result written in chat: ${message.text ?? "See the result in chat."}`
         : "The agent did not complete the turn successfully. The chat contains the details that are available.";
       this.append(call, "commentary", update, null);
       return;

@@ -16,6 +16,16 @@ const message = (patch: Partial<Message> = {}): Message => ({
 });
 
 describe("a quoted message", () => {
+  it("keeps a linked voice transcript exact and asks the engine to verify a named destination before acting", () => {
+    const spoken = 'Write "done" in the folder on drive E, project archive.';
+    const target = message({ role: "user", text: spoken, voiceTurn: { callId: "live-1", segmentId: "u0" } });
+    const prompt = promptWithReply("Work on the linked voice request.", target, "User", "live-1");
+    expect(prompt).toContain("verify the existing destination with read-only checks within the stated scope");
+    expect(prompt).toContain("Do not create a missing parent directory");
+    expect(JSON.parse(prompt.split("\n").at(-1)!)).toBe(spoken);
+    expect(promptWithReply("Different call", target, "User", "live-2")).not.toContain("Speech recognition can mishear");
+  });
+
   it("shows its readable quote, never the hidden citation payload", () => {
     const cited = `<!--omb-citation-v1:${"A".repeat(64)}-->\n> Quoted message:\n> the answer`;
     expect(replyExcerpt(cited)).toBe("> Quoted message: > the answer");

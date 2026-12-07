@@ -14,6 +14,7 @@ import type { LiveRouteDeps } from "./routes/live.ts";
 export interface LiveSessionWiringInput {
   bot(botId: string): LiveBot;
   history(threadId: string): LiveHistoryMessage[];
+  voiceModels?: LiveCallDeps["voiceModels"];
   cloudHome: boolean;
   othersOnLoopback(): boolean;
   /** Saves the Fish Audio or ElevenLabs agent the harness set up, with the account it belongs to. */
@@ -108,7 +109,7 @@ export function liveSessionWiring(input: LiveSessionWiringInput): {
       geminiRefusal: (auth) => geminiLiveCallRefusal(auth, { othersOnLoopback: input.othersOnLoopback() }),
       elevenlabsRefusal: (auth) => elevenLabsLiveCallRefusal(auth, { othersOnLoopback: input.othersOnLoopback() }),
       renewGemini: ({ key, endpoint, botId, threadId, voice }) => createGeminiLiveSession({ key, endpoint, voice, bot: input.bot(botId),
-        history: input.history(threadId), cloudHome: input.cloudHome, historyLimits: input.historyLimits?.(), nativeGemini: true, fetchImpl }),
+        history: input.history(threadId), cloudHome: input.cloudHome, historyLimits: input.historyLimits?.(), nativeGemini: true, voiceModels: input.voiceModels?.(botId, threadId), fetchImpl }),
       createSession: async ({ key, endpoint, sdp, botId, threadId, voice, standby, standbyIdleSeconds, verbatim, nativeGemini }) => {
         const historyLimits = input.historyLimits?.();
         if (endpoint.provider === "codex") {
@@ -117,7 +118,8 @@ export function liveSessionWiring(input: LiveSessionWiringInput): {
           return createCodexLiveSession({ ...config, sdp, voice });
         }
         if (endpoint.provider === "gemini") {
-          const session = await createGeminiLiveSession({ key, endpoint, voice, bot: input.bot(botId), history: verbatim ? [] : input.history(threadId), cloudHome: input.cloudHome, historyLimits, verbatim, nativeGemini, fetchImpl });
+          const session = await createGeminiLiveSession({ key, endpoint, voice, bot: input.bot(botId), history: verbatim ? [] : input.history(threadId), cloudHome: input.cloudHome, historyLimits, verbatim, nativeGemini,
+            ...(nativeGemini ? { voiceModels: input.voiceModels?.(botId, threadId) } : {}), fetchImpl });
           // Gemini has nothing to end: the session ends when the client closes it, and the token is single use.
           const { token } = relays.open(session.session_id, async () => undefined, nativeGemini);
           return { sessionId: session.session_id, gemini: { type: "gemini", session, relayToken: token, ...(verbatim ? { verbatim: true as const } : {}),

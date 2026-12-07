@@ -228,10 +228,13 @@ class GeminiLiveSession implements FishAgentSession {
 
   sendWorkUpdate(text: string, speak: boolean): void {
     this.heardThisTurn = false;
-    const typedPrefix = `${LIVE_VOICE_CONTEXT_PREFIX} ${LIVE_TYPED_CONTEXT} `;
+    const workPrefix = `${LIVE_VOICE_CONTEXT_PREFIX} `;
+    const typedPrefix = `${workPrefix}${LIVE_TYPED_CONTEXT} `;
     const typedRequest = !speak && this.narration.acceptsTypedRevisions && text.startsWith(typedPrefix) ? text.slice(typedPrefix.length) : undefined;
+    const workRecord = text.startsWith(workPrefix) ? text.slice(workPrefix.length) : text;
+    const audibleUpdate = this.options.native && speak ? `${workPrefix}Give one brief spoken update from this work record: ${JSON.stringify(workRecord)}` : undefined;
     this.post({
-      clientContent: { turns: [{ role: "model", parts: [{ text: typedRequest ? `${LIVE_TYPED_CONTEXT} ${JSON.stringify(typedRequest)}` : text }] }], turnComplete: speak || Boolean(typedRequest) },
+      clientContent: { turns: [{ role: audibleUpdate ? "user" : "model", parts: [{ text: audibleUpdate ?? (typedRequest ? `${LIVE_TYPED_CONTEXT} ${JSON.stringify(typedRequest)}` : text) }] }], turnComplete: speak || Boolean(typedRequest) },
       ...(typedRequest ? { typedRequest } : {}),
     });
   }

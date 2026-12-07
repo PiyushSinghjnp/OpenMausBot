@@ -548,7 +548,9 @@ describe("native Gemini 4 speech", () => {
       expect(t.delegate).toHaveBeenCalledExactlyOnceWith({}, { callId: "work-1" });
       expect(t.callbacks.onUserTranscript).toHaveBeenLastCalledWith({ final: true, text: "Use only the approved file.", segmentId: "s0" });
       expect(t.socket().sent).toContainEqual({ toolResponse: { functionResponses: [{ id: "work-1", name: FISH_DELEGATE_TOOL, scheduling: "WHEN_IDLE", response: { result: "On it." } }] } });
-      expect(t.socket().sent).toContainEqual({ clientContent: { turns: [{ role: "model", parts: [{ text: "A previous task finished." }] }], turnComplete: true } });
+      expect(t.socket().sent).toContainEqual({ clientContent: { turns: [{ role: "user", parts: [{
+        text: `${LIVE_VOICE_CONTEXT_PREFIX} Give one brief spoken update from this work record: "A previous task finished."`,
+      }] }], turnComplete: true } });
     } finally {
       await session.end();
     }

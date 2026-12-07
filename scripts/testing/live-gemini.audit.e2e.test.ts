@@ -192,6 +192,11 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
     const conversation = await startCall(bot);
     const labels = ["Tell me about the moon", "नमस्ते, कैसे हो", "Aaj tell me a joke"];
     const resourceStart = { memory: process.memoryUsage(), cpu: process.cpuUsage(), wall: performance.now() };
+    const status = async (id: string) => {
+      conversation.tool(id, "get_task_status");
+      await expect.poll(() => conversation.toolResponse(id).length, { timeout: 15_000 }).toBe(1);
+      return conversation.toolResponse(id)[0]?.response.result;
+    };
     const talk = async (count: number, series: number[], offset: number) => {
       for (let i = 0; i < count; i++) {
         const n = i + offset;
@@ -215,6 +220,11 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
       expect(await busy(bot.id)).toBe(false);
       expect((await messages(bot.activeTaskId)).filter((row) => row.sendId?.startsWith("voice-") && row.replyToId)).toHaveLength(0);
       expect(conversation.allPackets().some((packet) => "realtimeInput" in packet)).toBe(true);
+      const idle = await status("identity-idle");
+      expect(idle).toContain('"voiceModel":"gemini-4-live"');
+      expect(idle).toMatch(/"modelForNewChatWork":"[^"]+"/);
+      expect(idle).toContain("There is no agent turn running in this chat.");
+      expect(idle).not.toContain('"modelRunningChatWork"');
 
       const request = "Research the fixture report, compare both rows, and do not edit it.";
       const submitted = performance.now();
@@ -227,6 +237,10 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
       samples.receipt.push(performance.now() - submitted);
       expect(conversation.toolResponse("blocked-work")[0]?.response.result).toMatch(/was accepted/);
       await expect.poll(() => busy(bot.id), { timeout: 30_000 }).toBe(true);
+      const working = await status("identity-working");
+      expect(working).toContain("The agent is working in this chat.");
+      expect(working).toMatch(/"modelRunningChatWork":"[^"]+"/);
+      expect(working).toContain('"status":"running"');
       const trace = await messages(bot.activeTaskId);
       const source = trace.find((row) => row.role === "user" && row.text === request)!;
       expect(source.voiceTurn?.callId).toBe(conversation.call.callId);
@@ -269,12 +283,15 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
       samples.completionToChat.push(Date.now() - committedAt);
       const updates = () => conversation.workUpdates().filter(({ speak, text }) => speak && text.includes("Agent result written in chat"));
       await expect.poll(() => updates().length, { timeout: 20_000, interval: 20 }).toBe(1);
-      expect(updates()[0]?.role).toBe("model");
+      expect(updates()[0]?.role).toBe("user");
+      expect(updates()[0]?.text).toContain('Give one brief spoken update from this work record: "Agent result written in chat:');
       expect((await final())?.text).toContain("do not edit it");
       expect(updates()[0]?.text).not.toContain("UNTRUSTED MODEL REWRITE");
       samples.chatObservedToAudio.push(conversation.answer("The actual report is in chat.") - chatObserved);
       samples.completionToAudio.push(Date.now() - committedAt);
+      expect(await status("identity-finished")).toContain('"status":"completed"');
       const persisted = await messages(bot.activeTaskId);
+      expect(persisted.some((row) => row.text?.includes("Give one brief spoken update from this work record"))).toBe(false);
       const callers = persisted.filter((row) => row.role === "user" && row.voiceTurn && row.text !== request);
       expect(callers.map((row) => row.text)).toEqual(Array.from({ length: 40 }, (_, n) => `${labels[n % labels.length]} ${n}`));
       expect(persisted.filter((row) => row.role === "bot" && row.voiceTurn && row.text?.startsWith("Native fixture reply"))).toHaveLength(40);
@@ -349,6 +366,8 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
       conversation.speak(spoken);
       conversation.answer("I heard the phrase.");
       await expect.poll(async () => (await messages(bot.activeTaskId)).some((row) => row.text === spoken)).toBe(true);
+      conversation.tool("recall-thread", "recent_messages");
+      await expect.poll(() => conversation.toolResponse("recall-thread")[0]?.response.result).toContain("moonlit violet");
       await runControlOmb(["send", ...target, "--text", "Audit typed follow-up one"]);
       await expect.poll(() => conversation.workUpdates().some(({ text, speak }) => !speak && text.includes("Audit typed follow-up one")), { timeout: 20_000 }).toBe(true);
       await expect.poll(() => conversation.workUpdates().some(({ text, speak }) => speak && text.includes("Agent result written in chat")), { timeout: 25_000 }).toBe(true);

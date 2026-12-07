@@ -3,6 +3,21 @@ import { CLOUD_HOME_PLACE } from "./system-prompt.ts";
 import type { LiveHistoryLimits, LiveProvider } from "../shared/wire.ts";
 import type { Message } from "./store.ts";
 import { LIVE_STANDBY_IDLE_SECONDS_DEFAULT, resolveLiveHistoryLimits } from "../shared/live-call.ts";
+import { redactSecretsInText } from "./redact.ts";
+
+export interface LiveVoiceModels {
+  nextTask?: string;
+  runningTask?: string;
+}
+
+export function liveVoiceModelFacts(voiceModel: string, models?: LiveVoiceModels): string {
+  const label = (value: string | undefined) => value ? redactSecretsInText(value).slice(0, 180) : undefined;
+  return JSON.stringify({
+    voiceModel: label(voiceModel),
+    modelForNewChatWork: label(models?.nextTask),
+    modelRunningChatWork: label(models?.runningTask),
+  });
+}
 
 export const LIVE_MODEL = "gpt-live-1";
 const OPENAI_BASE = "https://api.openai.com";
