@@ -324,6 +324,7 @@ import { createStopLineRoutes } from "./routes/stop-line.ts"; import { createSug
 import { autoRoomDefault, lastAddressedBot, roomTurnMembers } from "./room-routing-members.ts";
 import { liveHistoryFrom, LiveSessionError, type LiveBot, type LiveHistoryMessage, type LiveVoiceModels } from "./live-call.ts";
 import { localLiveCodex } from "./live-codex.ts"; import { LiveCallController, LiveCallSignedOutError } from "./live-call-controller.ts"; import { liveSessionWiring } from "./live-session-wiring.ts";
+import { namesWorker, resolveLiveWorker } from "./live-worker-target.ts";
 import { liveCallSettings, liveSettingsFor, liveSettingsForClient, saveLiveSettings } from "./live-settings.ts"; import { azureLiveCallRefusal, liveScopeRefusal } from "./live-access.ts";
 import { recordLiveCall, spokenLineFields, titleLiveCall } from "./live-call-record.ts"; import { finalTurnBlock, noteGroupTurn, roomRoundPasses, roomTurnsPerMember, turnsPerMemberPatch, turnsSince } from "./room-round-turns.ts";
 import { narrateTool, toUtterances } from "./tts/speech-text.ts";
@@ -3830,6 +3831,7 @@ const questionRouting = createQuestionRouting({ store, handedInUnproven, active:
   answerLive: async (threadId, requestId, text) => await answerRequest(threadId, botForThread(store.botByThread(threadId)?.id ?? "", threadId)?.modelSelection.instanceId ?? "", requestId, "answer", text) === "answered", settleSignIns: (node) => signInSettle.answeredElsewhere(node),
   keptPrivate: (node, requester) => keptPrivate({ child: teamHost.privateTo(node.threadId), parent: teamHost.privateTo(requester.threadId) }),
   steer: async (threadId, text) => canSteerThread(threadId) && (await steerThread(threadId, text)) !== "refused", mayReach: outsideLineage.mayReach });
+let reportLiveWorker: ((node: HandoffView) => void) | undefined;
 const remoteTeammates = new RemoteTeammates(); const remoteHandoff = createRemoteHandoff({ teammates: remoteTeammates, coordinator: () => coordinator, localBots: () => store.bots, botName: (id) => store.bot(id)?.name, outside: (threadId) => (outsideLineage.outsideDrivenThread(threadId) || outsideLineage.cloudGuestDriven(threadId) ? OUTSIDE_STAYS_HERE : undefined), file: join(DATA_DIR, "remote-teammate-work.json"), log: (line) => console.error(line) }); const handoffFiles = createHandoffFiles({ dataDir: DATA_DIR, attachmentsDir: ATTACHMENTS_DIR, botName: (id) => store.bot(id)?.name, node: (id) => coordinator.node(id), children: (id) => coordinator.children(id), discard: deleteAttachment, threadsReferencing, changes: (listener) => store.onChange(listener), log: (line) => console.error(line),
   worksInOwnFolder: (botId, threadId) => turnsRunInOwnFolder(botId, threadId, store.taskByThread(botId, threadId)?.cwd, store.bot(botId)?.cwd, Boolean(store.groupByThread(threadId))), vmHome: (botId) => localVmMode(cfg) === "per-bot" ? perBotLocalVmTarget(botId).workspaceDir : null, withheld: (child, parent) => Boolean(roomHandoffProblem(child, parent)) || keptPrivate({ child: teamHost.privateTo(child.threadId), parent: teamHost.privateTo(parent.threadId) }) });
 const validateModelProposal = (selection: ModelSelection, current?: BotRecord): string | null => {
@@ -3877,6 +3879,7 @@ const handedLines: HandedLineDeps | undefined = CLOUD_TEAM ? undefined : { store
       if (directThreadIds.size > 0) drainQueuedSends(); pokeBoard();
     },
     report: (child, parent) => {
+      if (parent) reportLiveWorker?.(child);
       askCards.closed(child); if (child.outcome === "expired" && child.cards?.length) stopCards(child.threadId, new Set(child.cards));
       if (!parent) {
         endParkedRoot(parkedSeats, child, (botId, threadId) => store.taskByThread(botId, threadId)?.activity, (botId, threadId) => store.setTaskActivity(botId, threadId, "idle"));
@@ -4035,7 +4038,9 @@ const handedLines: HandedLineDeps | undefined = CLOUD_TEAM ? undefined : { store
       const rows = turnRows(node);
       const request = !node.parentId && !node.groupId ? store.activePath(node.threadId).findLast((row) =>
         row.role === "user" && !row.voiceTurn && row.at <= (node.startedAt ?? node.createdAt)) : undefined;
-      if (nativeVoiceSource(node.threadId, request)) return ["voice request may have already acted; verify the outcome before starting a new request"];
+      if (node.executions > 0 && (coordinator.node(node.rootId)?.voiceRequestId || nativeVoiceSource(node.threadId, request))) {
+        return ["voice request may have already acted; verify the outcome before starting a new request"];
+      }
       return outwardActions(rows);
     },
     shareAnswer: createShareAnswer({ askedFrom: (node) => (node.parentId ? coordinator.node(node.parentId)?.threadId : undefined), audienceOf: teamHost.audienceOf, pinned: (botId, threadId) => store.taskByThread(botId, threadId)?.cwd, botFolder: (botId) => store.bot(botId)?.cwd, privateFolders: TASK_WORKSPACES_DIR }),
@@ -7619,11 +7624,12 @@ async function beginTurn(
   directTurnDispatchClaims.set(threadId, { id: dispatchClaimId, botId, threadId, phase: "setup" }); liveTurns.dispatchStarted(threadId);
   directTurnBots.set(threadId, bot);
   beginInternalCapabilityGeneration(threadId, dispatchClaimId);
+  const callSource = nativeVoiceSource(threadId, userMessage);
   if (!opts?.coordination && !opts?.compactOnly && (!opts?.cardContinuation || opts.goalRunId || opts.ownRoot)) {
     const opener = handoffOpener({ botId: bot.id, threadId }, threadId);
     coordinator.beginTurn({ id: dispatchClaimId, address: { botId: bot.id, threadId }, brief: resolvedImages.text,
-      level: approvalModeForTurn(bot, commsDepth > 0, threadId), ...(opener ? { opener } : {}), origin: requestOrigin,
-      ...(opts?.goalRunId ? { goalRunId: opts.goalRunId } : {}) });
+      level: callSource ? "ask" : approvalModeForTurn(bot, commsDepth > 0, threadId), ...(opener ? { opener } : {}), origin: requestOrigin,
+      ...(opts?.goalRunId ? { goalRunId: opts.goalRunId } : {}), ...(callSource && userMessage ? { voiceRequestId: userMessage.id } : {}) });
   }
   if (!opts?.computerSelectionContinuation && !opts?.cardContinuation && !opts?.automationSource && !opts?.unattended &&
       !opts?.commsDepth && !opts?.coordination && !inheritedTeamComputer(bot) && bot.computer !== "off" && agentsMounted && !botDrivenConversation(task)) {
@@ -7791,9 +7797,15 @@ async function beginTurn(
           : null;
       const cwd = (linkLimited ? privateWorkspace : pinnedCwd) ?? undefined; // work from the far side: the thread's own scratch folder, never the person's
       const checkpointCwd = cwd && cwd !== privateWorkspace ? cwd : undefined;
-      const callSource = nativeVoiceSource(threadId, userMessage);
-      const voiceWrite = callSource ? { targets: spokenPaths(callSource.text ?? ""), verified: (path: string, toolCallId: string) =>
-        recordLiveEffect({ botId: bot.id, threadId, generation: dispatchClaimId }, { kind: "file", operation: "written", effectId: redactSecretsInText(path, bot.id).slice(0, 1_024), toolCallId: toolCallId.slice(0, 200) }) } : undefined;
+      const workNode = coordinator.node(opts?.coordination?.id ?? dispatchClaimId);
+      const voiceRoot = workNode && coordinator.node(workNode.rootId);
+      const voiceRow = voiceRoot?.voiceRequestId ? store.activePath(voiceRoot.threadId).find((row) => row.id === voiceRoot.voiceRequestId) : undefined;
+      const originalVoiceSource = callSource ?? (voiceRoot && nativeVoiceSource(voiceRoot.threadId, voiceRow));
+      const voiceWrite = callSource || voiceRoot?.voiceRequestId ? {
+        targets: spokenPaths(originalVoiceSource?.text ?? ""),
+        verified: (path: string, toolCallId: string) => recordLiveEffect({ botId: bot.id, threadId, generation: dispatchClaimId },
+          { kind: "file", operation: "written", effectId: redactSecretsInText(path, bot.id).slice(0, 1_024), toolCallId: toolCallId.slice(0, 200) }),
+      } : undefined;
       const dwebUrl = process.env.DWEB_URL?.trim();
       if (dwebUrl) integrations.dweb = { url: dwebUrl };
       let teamComputer = computerSkipped || proactive.fence.confines(threadId) || botApiThread(threadId) ? undefined : inheritedTeamComputer(bot);
@@ -8240,6 +8252,8 @@ async function beginTurn(
         }),
         { id: "coordination", label: "Team and who is speaking", text: PROVENANCE_PROMPT + (coordinationPrompt && !apiFenced ? ` ${coordinationPrompt}` : "") }, teamRosterPart(coordinationPrompt && !apiFenced ? teamPrompt.roster : ""),
         { id: "assignment", label: "Teammate task", text: coordinationNode?.parentId ? `\n${[coordinationSystemInstructions(), roomJobs.laneBulletin(coordinationNode)].filter(Boolean).join("\n")}` : "" },
+        { id: "live-workers", label: "Voice worker control", text: voiceWrite && integrations.agents
+          ? "For independent workers requested on this call, use the OpenMausBot coordination tools. Use coordinate_bots for configured teammates and start_thread with report_back true for independent jobs on your own model. Report the real assignment receipts. Use these tracked assignments instead of private engine subagents. Follow existing tool restrictions if an assignment is refused." : "" },
         { id: "outstanding", label: "Outstanding teammate work", text: teammatePrompts.outstanding(threadId) },
         { id: "teammate-questions", label: "Teammates' questions to the person", text: teammatePrompts.questions(liveBot ?? bot, threadId) },
         { id: "credential", label: "Credentials", text: credentialPrompt }, { id: "just-do-it", label: "Full access", text: approvalModeForTurn(bot, commsDepth > 0, threadId) === "full" && !isUnattended(bot.id, threadId) && coordinationNode?.origin?.kind !== "outside" ? JUST_DO_IT_PROMPT : "" },
@@ -12285,9 +12299,14 @@ function liveCallTitle(botId: string, threadId: string, excerpt: string): Promis
 const liveWiring = liveSessionWiring({ codex: () => localLiveCodex(cfg, DESKTOP_MANAGED && !CLOUD_HOME && !HOSTED_WORKSPACE), bot: liveBotFor, history: liveHistoryFor, voiceModels: liveVoiceModelsFor, cloudHome: Boolean(CLOUD_HOME), othersOnLoopback: adminActivityRecording, saveAgent: (agent) => { saveConfig({ live: agent }); Object.assign(cfg, loadConfig()); }, language: appLanguage, fishAgentLanguage: () => cfg.live?.fishAgentLanguage, historyLimits: () => cfg.live });
 const liveExecution = createLiveExecutionReceipts(DATA_DIR);
 function nativeVoiceSource(threadId: string, row: Message | undefined): Message | undefined {
-  if (!row?.callId || row.via !== "call" || !row.replyToId || row.sendId !== `voice-${row.callId}-${row.replyToId}`) return;
+  if (!row?.replyToId || row.via !== "call") return;
   const source = store.activePath(threadId).find((line) => line.id === row.replyToId);
-  return source?.role === "user" && source.voiceTurn?.callId === row.callId && source.sender?.id === row.sender?.id ? source : undefined;
+  return isNativeVoiceSource(row, source) ? source : undefined;
+}
+function isNativeVoiceSource(row: Message, source: Message | undefined): boolean {
+  return Boolean(row.role === "user" && row.callId && row.via === "call" && row.replyToId &&
+    row.sendId === `voice-${row.callId}-${row.replyToId}` && source?.role === "user" &&
+    source.voiceTurn?.callId === row.callId && source.sender?.id === row.sender?.id);
 }
 function nativeRequestAt(capability: Pick<InternalCapability, "botId" | "threadId" | "generation">): { row: Message; source: Message } | undefined {
   const { botId, threadId, generation } = capability;
@@ -12335,12 +12354,36 @@ function ownLiveRequest(auth: RequestAuth, threadId: string, taskId: string): Me
   const person = auth.kind === "session" ? actorKey(auth) : undefined;
   return row && row.sender?.id === person && nativeVoiceSource(threadId, row) ? row : undefined;
 }
-function liveWorkers(auth: RequestAuth, threadId: string, taskId?: string): HandoffView[] {
-  const owner = directRequestOwners.get(threadId);
-  if (!owner?.messageId || (taskId && taskId !== owner.messageId) || !ownLiveRequest(auth, threadId, owner.messageId)) return [];
+function liveWorkers(auth: RequestAuth, botId: string, threadId: string) {
   const visible = visibleTo(viewerFor(auth));
-  const nodes = [...owner.generations].flatMap((rootId) => coordinator.children(rootId));
-  return nodes.filter((node) => node.parentId && !node.groupId && node.threadId !== threadId && visible.thread(node.threadId)).slice(-12);
+  if (!liveSignedIn(auth) || !store.taskByThread(botId, threadId) || !visible.thread(threadId)) return [];
+  const lines = new Map(store.activePath(threadId).map((row) => [row.id, row]));
+  const actor = auth.kind === "session" ? actorKey(auth) : undefined;
+  const owner = directRequestOwners.get(threadId);
+  const nodes = coordinator.inThread(threadId).filter((node) => !node.parentId && node.botId === botId);
+  const workers = nodes.flatMap((root) => {
+    const taskId = root.voiceRequestId ?? (owner?.generations.has(root.id) ? owner.messageId : undefined);
+    const row = taskId && lines.get(taskId);
+    const source = row && row.replyToId ? lines.get(row.replyToId) : undefined;
+    if (!taskId || !row || row.sender?.id !== actor || !isNativeVoiceSource(row, source)) return [];
+    const requestId = taskId;
+    return coordinator.children(root.id).flatMap(function collect(node): Array<{ node: HandoffView; taskId: string; workerId: string; name?: string; title?: string }> {
+      if (!visible.thread(node.threadId) || (node.groupId && !visible.group(node.groupId))) return [];
+      const redact = (text: string | undefined) => text && redactSecretsInText(text, node.botId).slice(0, 120);
+      const title = node.groupId ? store.groupTaskByThread(node.groupId, node.threadId)?.title : store.taskByThread(node.botId, node.threadId)?.title;
+      return [{ node, taskId: requestId, workerId: node.id, name: redact(store.bot(node.botId)?.name), title: redact(title) },
+        ...coordinator.children(node.id).flatMap(collect)];
+    });
+  }).sort((a, b) => a.node.createdAt - b.node.createdAt || a.workerId.localeCompare(b.workerId));
+  return workers.map((worker, index) => ({ ...worker, ordinal: index + 1 }));
+}
+
+function liveWorkerSteering(node: HandoffView) {
+  const generation = directTurnGenerationByThread.get(node.threadId);
+  if (node.groupId || node.status !== "running" || !generation || directCoordinationSettlers.get(generation)?.nodeId !== node.id ||
+      store.taskByThread(node.botId, node.threadId)?.activity === "waiting-on-you" || openPersonCard(node.threadId)) return;
+  const adapter = runningTurnEngines.get(node.threadId)?.adapter;
+  return adapter?.capabilities.queueing && adapter.steer ? { generation, adapter } : undefined;
 }
 const liveCalls = new LiveCallController({
   store,
@@ -12377,7 +12420,7 @@ const liveCalls = new LiveCallController({
   recentVoiceHistory: liveHistoryFor,
   narrationCheckpoints: createLiveNarrationCheckpoints(DATA_DIR),
   verifiedEffects: liveExecution.read,
-  scopedTasks: ({ auth, botId, threadId, taskId, workerId }) => {
+  scopedTasks: ({ auth, botId, threadId, taskId, workerId, workerRef }) => {
     if (!liveSignedIn(auth) || !store.taskByThread(botId, threadId) || !visibleTo(viewerFor(auth)).thread(threadId)) return;
     const actor = auth.kind === "session" ? actorKey(auth) : undefined;
     const { messages: lines } = store.messagesTail(threadId, 220);
@@ -12390,25 +12433,72 @@ const liveCalls = new LiveCallController({
         : running ? (store.taskByThread(botId, threadId)?.activity === "waiting-on-you" ? "waiting for a response in chat" : "running") : "outcome uncertain";
       return { taskId: line.id, status, effects: taskId ? liveExecution.read({ user: actor ?? "local-owner", botId, threadId, requestId: line.id }) : undefined };
     });
-    const workers = liveWorkers(auth, threadId, taskId).filter((worker) => !workerId || worker.id === workerId).map((worker) => ({
-      workerId: worker.id, status: worker.status, name: store.bot(worker.botId)?.name, models: liveVoiceModelsFor(worker.botId, worker.threadId),
-    }));
-    return { tasks, workers };
+    const scoped = liveWorkers(auth, botId, threadId).filter((worker) => !taskId || worker.taskId === taskId);
+    const exact = workerId ?? (workerRef ? resolveLiveWorker(workerRef, scoped)?.workerId : undefined);
+    const candidates = exact || workerRef ? scoped.filter((worker) => worker.workerId === exact) : scoped;
+    const active = candidates.filter(({ node }) => !["completed", "failed", "cancelled"].includes(node.status));
+    const finished = candidates.filter(({ node }) => ["completed", "failed", "cancelled"].includes(node.status));
+    const workers = (exact ? candidates : [...active.slice(0, 20), ...finished.slice(-4)]).map(({ node, taskId, workerId, name, title, ordinal }) => {
+      const unstarted = node.status === "queued" && node.executions === 0;
+      return {
+        workerId, taskId, ordinal, name, title, parentWorkerId: node.parentId === node.rootId ? undefined : node.parentId,
+        status: node.pausedByCaller ? "paused before dispatch" : node.status,
+        outcome: node.outcome,
+        lastProgressAt: node.lastProgressAt, models: liveVoiceModelsFor(node.botId, node.threadId),
+        controls: { cancel: !["completed", "failed", "cancelled"].includes(node.status), pause: unstarted && !node.pausedByCaller,
+          resume: Boolean(node.pausedByCaller), revise: unstarted || Boolean(liveWorkerSteering(node)) },
+        ...(exact && ["completed", "failed"].includes(node.status) ? {
+          reportedResult: redactSecretsInText(node.result, node.botId).slice(0, 1_400), externalActionVerified: false,
+        } : {}),
+      };
+    });
+    return { tasks, workers, additionalActiveWorkers: Math.max(0, active.length - 20),
+      ...(workerRef && !exact ? { workerLookup: "No unique match. Ask for the worker number or ID." } : {}) };
   },
-  cancelVoiceTask: async ({ auth, botId, threadId, taskId, workerId, queued }) => {
+  controlVoiceWorker: async ({ auth, botId, threadId, taskId, workerId, action, text }) => {
+    const workers = liveWorkers(auth, botId, threadId);
+    const worker = resolveLiveWorker(text, workers, workerId, action);
+    if (!worker || (taskId && taskId !== worker.taskId)) {
+      const clearlyParent = (taskId && text.includes(taskId)) || /\b(?:whole|entire|parent|main) (?:task|request)\b/iu.test(text);
+      if (workerId || namesWorker(text) || (workers.length > 0 && !clearlyParent)) {
+        return "No work was changed. Ask the caller to identify one worker by its name, number, or canonical ID.";
+      }
+      return;
+    }
+    const { node } = worker;
+    if (["completed", "failed", "cancelled"].includes(node.status)) return "That worker has already ended. Check its recorded outcome.";
+    if (action === "cancel") {
+      return coordinator.stopHandoff(node.id) === "stopped"
+        ? "Cancellation was recorded for the selected worker and its dependents."
+        : "No worker was stopped. Check its latest status.";
+    }
+    if (action === "pause" || action === "resume") {
+      if (action === "pause" && node.pausedByCaller) return "That worker's dispatch is already paused.";
+      if (action === "resume" && node.status === "running") return "That worker is already running.";
+      if (!coordinator.pauseHandoff(node.id, action === "pause")) {
+        return node.status === "running" ? "This running worker cannot be suspended safely. It is still running."
+          : "That worker is not in a queue state that supports this action.";
+      }
+      return action === "pause" ? "That worker's dispatch is paused." : "That worker is eligible for dispatch again.";
+    }
+    if (coordinator.reviseQueuedHandoff(node.id, text)) return "The caller's revised instructions were saved for this worker's first turn.";
+    const steering = liveWorkerSteering(node);
+    if (!steering) return "This worker cannot accept a revision in its current engine or state.";
+    const result = await steering.adapter.steer!(node.threadId, personPrompt(node.threadId, messageSender(auth), text)).catch(() => "indeterminate" as const);
+    if (directTurnGenerationByThread.get(node.threadId) !== steering.generation || result === "indeterminate") {
+      return "Revision outcome is uncertain. Check the worker before retrying.";
+    }
+    return result === "steered" ? "The worker's engine accepted the revised instructions." : "The worker did not accept the revision.";
+  },
+  cancelVoiceTask: async ({ auth, botId, threadId, taskId, queued }) => {
     if (!liveSignedIn(auth) || !store.taskByThread(botId, threadId) || !visibleTo(viewerFor(auth)).thread(threadId)) return "The requested work is unavailable.";
     const actor = runActor(auth);
-    if (queued && !workerId) {
+    if (queued) {
       const waiting = queuedSteerSender(botId, threadId, taskId);
       if (!waiting || runOwners.removeRefusal(threadId, waiting.sender, actor)) return "That queued task is unavailable.";
       return cancelSteeredMessage(botId, taskId, threadId) ? "That queued task was cancelled." : "The task left the queue. Check task status before retrying.";
     }
     if (runOwners.stopRefusal(threadId, actor) || !ownLiveRequest(auth, threadId, taskId)) return "The requested work is unavailable.";
-    if (workerId) {
-      if (!liveWorkers(auth, threadId, taskId).some((worker) => worker.id === workerId)) return "That worker is unavailable or is managed inside the engine.";
-      const result = coordinator.stopHandoff(workerId);
-      return result === "stopped" ? "The selected worker and its own dependent work were stopped." : "No running worker was stopped. Check its latest status.";
-    }
     const current = directRequestOwners.get(threadId);
     if (current?.messageId !== taskId || current.stopped || !threadBusy(botId, threadId)) return "That request is no longer the active turn.";
     await stopThreadForPerson(botId, threadId, messageSender(auth));
@@ -12489,6 +12579,18 @@ const liveCalls = new LiveCallController({
   log: (line) => console.log(line),
 });
 sessions.onSessionRevoked((sessionId) => liveCalls.sessionRevoked(sessionId)); sessions.onSessionRevoked((sessionId) => { phonePush.forget(`session:${sessionId}`); phoneActivity.forget(`session:${sessionId}`); }); ROUTES.push(createPhonePushRoutes({ push: phonePush, live: (auth) => auth.kind === "loopback" || sessions.isLive(auth.session.id) }), createPhoneActivityRoutes({ push: phonePush, activity: phoneActivity, live: (auth) => auth.kind === "loopback" || sessions.isLive(auth.session.id) }), createPhonePresenceRoutes({ live: (auth) => auth.kind === "loopback" || sessions.isLive(auth.session.id), away: (key, away) => { for (const client of sseClients) if (client.pushKey === key) client.away = away; } }));
+reportLiveWorker = (node) => {
+  const root = coordinator.node(node.rootId);
+  if (!root?.voiceRequestId) return;
+  liveCalls.workerUpdate(root.threadId, root.botId, node.id, (auth) => {
+    const worker = liveWorkers(auth, root.botId, root.threadId).find((candidate) => candidate.workerId === node.id);
+    if (!worker) return;
+    const identity = JSON.stringify({ ordinal: worker.ordinal, title: worker.title ?? worker.name, workerId: worker.workerId });
+    if (node.status === "completed") return `Worker ${identity} finished its agent turn.`;
+    if (node.status === "failed") return `Worker ${identity} failed its assigned turn.`;
+    if (node.status === "cancelled") return `Worker ${identity} was cancelled.`;
+  });
+};
 ROUTES.push(createDataRoutes({
   bot: (id) => store.bot(id),
   engine: dataEngine,

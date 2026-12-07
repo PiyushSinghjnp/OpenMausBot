@@ -2,7 +2,7 @@
 // was said to the harness as on a Fish Audio call. The token's setup is locked by the harness (server/live-gemini.ts), so
 // the setup sent here only names the model and the session to resume.
 import type { LiveGeminiSession } from "../../shared/wire";
-import { LIVE_NARRATION_CHECKPOINT_TOOL, LIVE_NARRATION_INTENT_TOOL, LIVE_TYPED_CONTEXT, LIVE_VOICE_CONTEXT_PREFIX, LIVE_VOICE_HISTORY_TOOL, LIVE_VOICE_STATUS_TOOL, LIVE_VOICE_MEMORY_TOOL, LIVE_VOICE_CANCEL_TOOL, LIVE_VOICE_REVISE_TOOL } from "../../shared/live-call";
+import { LIVE_NARRATION_CHECKPOINT_TOOL, LIVE_NARRATION_INTENT_TOOL, LIVE_TYPED_CONTEXT, LIVE_VOICE_CONTEXT_PREFIX, LIVE_VOICE_HISTORY_TOOL, LIVE_VOICE_STATUS_TOOL, LIVE_VOICE_MEMORY_TOOL, LIVE_VOICE_CANCEL_TOOL, LIVE_VOICE_REVISE_TOOL, LIVE_VOICE_PAUSE_TOOL, LIVE_VOICE_RESUME_TOOL } from "../../shared/live-call";
 import { t } from "./i18n";
 import { browserGeminiAudio, type GeminiAudio } from "./live-call-gemini-audio";
 import { LiveNarration } from "./live-call-narration";
@@ -695,7 +695,8 @@ class GeminiLiveSession implements FishAgentSession {
           this.runToolCall(call);
           return false;
         }
-        if (call.name === "delegate" || call.name === LIVE_VOICE_MEMORY_TOOL || call.name === LIVE_VOICE_CANCEL_TOOL || call.name === LIVE_VOICE_REVISE_TOOL) {
+        if (call.name === "delegate" || call.name === LIVE_VOICE_MEMORY_TOOL || call.name === LIVE_VOICE_CANCEL_TOOL ||
+            call.name === LIVE_VOICE_REVISE_TOOL || call.name === LIVE_VOICE_PAUSE_TOOL || call.name === LIVE_VOICE_RESUME_TOOL) {
           if (!this.narration.generating || this.nativeCallerActive || this.heardThisTurn) return true;
           this.nativeToolResponse(call, "Narration context cannot submit work. Wait for a new request from the caller.");
           return false;

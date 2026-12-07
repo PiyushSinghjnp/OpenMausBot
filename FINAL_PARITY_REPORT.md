@@ -14,7 +14,7 @@ Evidence paths outside this repository identify artifacts kept in the local audi
 
 - **Actual voice.** Short responses and implicit references worked without delegation. Hindi, English and Hinglish were observed. Selected-agent delegation and spoken completion have real evidence. Same-thread recall worked after hang-up. A real file request demonstrated a serious spoken-scope error. The requested fixture remained empty while the permissive compute engine created an unintended directory and file from a misheard path. The artifact was left untouched. [Live case register](VOICE_END_TO_END_TEST_RESULTS.md) · File metadata (`../.dots-audit/evidence/outside-artifact.json`)
 - **Backend or deterministically simulated.** Multiple voice turns during gated compute, task survival, permission checks, constrained tokens, renewals, scheduler retry and idempotency, alternate supported durations and quota failure. Fixture assertions (`../.dots-audit/baseline-fixtures.json`)
-- **Missing or unqualified.** Native multi-worker control and adjudication, physical echo and iPhone/Tailscale, independently hosted worker availability, live connected-account workflows and distinct real 40- and 60-minute story captures. [Missing capabilities](MISSING_CAPABILITIES.md)
+- **Missing or unqualified.** Real-provider qualification of the app-managed worker controls, provider-private controls, multi-worker adjudication, physical echo and iPhone/Tailscale, independently hosted worker availability, live connected-account workflows and distinct real 40- and 60-minute story captures. [Missing capabilities](MISSING_CAPABILITIES.md)
 
 ## Changes and regressions
 

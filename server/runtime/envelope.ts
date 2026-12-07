@@ -138,6 +138,7 @@ export function composeEnvelope(a: Assignment, names: EnvelopeNames, parent?: As
   const doneWhen = quote(a.doneWhen, QUOTE_MAX);
   if (doneWhen) body.push(`Done when: "${doneWhen}".`);
   body.push("", `Brief from ${requester}:`, escapeEnvelope(a.brief));
+  if (a.callerRevision) body.push("", "The caller revised this assignment before dispatch. Apply the revision within the original access and approval rules:", escapeEnvelope(a.callerRevision));
   if (a.answer !== undefined) body.push("", answerLine(a, names));
   return body.join("\n");
 }

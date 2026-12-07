@@ -256,6 +256,20 @@ describe("RuntimeCoordinator: the requesting turn and its tree", () => {
     expect(w.coordinator.status(second.id)!.assignment).toMatchObject({ level: "auto", levelSource: "chief" });
   });
 
+  it("keeps a voice worker tree at explicit approval across descendants", () => {
+    const w = world(hold);
+    w.host.chiefs.add(chief.threadId);
+    w.host.chiefs.add(builder.threadId);
+    w.host.levelOf = () => ({ level: "full", chief: "full", driverKind: "claudeAgent" });
+    begun(w, chief, "voice-turn", "Check this with two workers", { voiceRequestId: "chat-request", level: "ask" });
+    const first = send(w, chief, "voice-turn", undefined, builder, "Coordinate the check").node;
+    w.coordinator.tick();
+    const nested = send(w, builder, "voice-turn", first.id, tester, "Verify the evidence").node;
+    expect(w.coordinator.status(first.id)?.assignment.level).toBe("ask");
+    expect(w.coordinator.status(nested.id)?.assignment.level).toBe("ask");
+    expect(w.coordinator.stopHandoff(first.id)).toBe("stopped");
+  });
+
   it("active() is all() without the ended nodes, with the same views", async () => {
     const w = world();
     const ended_ = new Set(["completed", "failed", "cancelled"]);

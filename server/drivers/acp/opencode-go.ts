@@ -768,7 +768,7 @@ const support = (
       if (voiceScoped) {
         allowOwnedDirectories(env, botId, cwd);
         const policy = JSON.parse(env.OPENCODE_PERMISSION ?? "{}") as Record<string, unknown>;
-        env.OPENCODE_PERMISSION = JSON.stringify({ ...policy, external_directory: "deny", edit: "ask", bash: "ask" });
+        env.OPENCODE_PERMISSION = JSON.stringify({ ...policy, external_directory: "deny", edit: "ask", bash: "ask", task: "deny" });
         return;
       }
       if (!fullAuto) {

@@ -1,6 +1,6 @@
 # Agent orchestration audit
 
-The development branch separates acceptance, active dispatch, agent-turn completion and verified tool effects. Status matches canonical request IDs and the current caller, bot and thread. The existing job coordinator supplies app-managed workers. Selected-engine steering applies to the active parent when supported, and worker cancellation applies to a matched app-managed assignment. Engine-internal OpenCode child IDs remain outside this contract. The coordinator's existing parallel work and restart logic stay in use. Interrupted voice work with uncertain external effects is fenced from automatic restart replay. [Incremental verification](NEXT_IMPLEMENTATION_REPORT.md)
+The development branch separates acceptance, active dispatch, agent-turn completion and verified tool effects. Native voice work stores its canonical chat request on the existing coordinator root. The caller can look up owned workers and their descendants by their coordinator IDs, titles or conversation worker numbers across calls in the same thread. Worker cancellation stops the selected subtree. Revision uses the adapter's steering operation where available, or stores the caller's instructions for a queued worker. Pause and resume control dispatch before a worker starts, subject to the normal queue expiry. Engine-internal child sessions remain outside this contract. Interrupted voice work with uncertain external effects is fenced from automatic restart replay. [Incremental verification](NEXT_IMPLEMENTATION_REPORT.md)
 
 Evidence paths outside this repository identify artifacts kept in the local audit workspace. The reports record the results and procedures.
 
@@ -15,18 +15,20 @@ flowchart LR
     Chat -->|Scoped update| Controller
     Controller -->|Grounded spoken update| Gemini
     Agent -->|Existing authorized tools| Tools[Files, apps, memory and routines]
-  Agent -->|Engine-managed fan-out| Workers[OpenCode child workers]
+    Agent -->|Existing assignment tools| Coordinator[OpenMausBot coordinator]
+    Controller -->|Scoped worker status and controls| Coordinator
+    Coordinator -->|Independent assignments| Workers[Managed workers]
 ```
 
 | Area | What the evidence qualifies | Remaining gap |
 | --- | --- | --- |
 | Basic routing | Real speech answered factual and conversational questions directly. The selected OpenCode agent accepted natural spoken work. | A multi-provider routing quality test and independently scored reasoning tasks. |
 | Concurrency | A deterministic gate held one selected engine task while 20 further voice turns succeeded. A real spoken request caused OpenCode to start three overlapping child sessions. | Qualify a real conversational turn while all three workers are provably blocked, and test revoking authority from one worker independently. |
-| Work identity | The controller distinguishes the talking model, selected model and running model. It carries accepted parent request IDs and authenticates the original thread. The engine's session table confirmed three child starts within 22 ms and exposed one initial typo in a reported ID. | User-addressable IDs and worker names across threads, including query, revision and targeted cancellation. |
+| Work identity | The controller distinguishes the talking model, selected model and running model. Managed workers expose runtime IDs, titles, status and supported controls, including nested workers, for the caller's original thread. The earlier OpenCode run exposed three engine-private child starts within 22 ms and one model-reported ID typo. | Real-provider qualification of the updated, app-managed worker routing. |
 | Approval | The same compute approval and command policies apply to delegated requests. A tool call from the voice model cannot approve a sensitive action. | A complete synthetic voice-triggered approve/deny decision with independently verified side effects. |
 | Result delivery | One authoritative terminal chat result is relayed as a spoken update in the controlled harness. A prior real desktop calculation produced one correct spoken announcement. | Real concurrent-turn interruption and uncertainty qualification for complex results. |
 | Coordination | Application team and automation paths exist separately from the selected voice thread. | Durable fan-out and joins, dependencies, conflict adjudication and a fallback policy specific to voice-started work. |
 
-The fixture evidence covers admission, isolation, failure, cancellation and task survival after hang-up. The actual three-worker run confirms the current OpenCode configuration can implement fan-out behind a single voice handoff. Worker-specific control in the native call is a separate capability. [Controller](server/live-call-controller.ts) · [Gemini setup and tools](server/live-gemini.ts) · OpenCode worker records (`../.dots-audit/evidence/opencode-worker-ids.json`) · [Case results](VOICE_END_TO_END_TEST_RESULTS.md)
+One native Gemini session relays status and outcome updates for the managed workers. The caller can keep talking during independent work. Worker findings are labelled as agent output. The existing execution receipt system provides proof of external effects where a tool supports verification. [Controller](server/live-call-controller.ts) · [Gemini setup and tools](server/live-gemini.ts) · [Worker integration fixture](scripts/testing/live-gemini.audit.e2e.test.ts) · [Case results](VOICE_END_TO_END_TEST_RESULTS.md)
 
 Dots is publicly described as able to use background agents for parallel work. That establishes a comparator capability, without specifying its worker count or internal scheduling algorithm. [OpenAI Meet dots](https://learn.chatgpt.com/docs/dots)

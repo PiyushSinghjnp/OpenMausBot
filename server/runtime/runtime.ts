@@ -49,6 +49,7 @@ export interface BeginRequest {
   /** Default "resume"; external runtimes use "poll". */
   reply?: Reply;
   goalRunId?: string;
+  voiceRequestId?: string;
 }
 
 const BRIEF_MAX = 12_000;
@@ -171,6 +172,7 @@ export class Runtime {
       level: req.level, levelSource: "own", executions: 1, restarts: 0, createdAt: now, startedAt: now, lastActivityAt: now,
       result: "", rework: false, budgets: { since: now, requests: 0, executions: 1, wakes: 0, total: 1 }, version: 1,
       ...(req.goalRunId ? { goalRunId: req.goalRunId } : {}),
+      ...(req.voiceRequestId ? { voiceRequestId: req.voiceRequestId } : {}),
     };
     this.store.transaction(() => {
       this.store.insert(root, { kind: "enqueued", at: now, detail: "queued: root" });
@@ -285,7 +287,7 @@ export class Runtime {
     if (!this.opened) this.open();
     if (this.reportDue.size > 0) return "busy";
     const live = this.store.all({ nonTerminal: true });
-    if (live.some(n => n.status === "resume" || ((n.status === "queued" || n.status === "running") && !this.away(n)))) return "busy";
+    if (live.some(n => n.status === "resume" || ((n.status === "running" || (n.status === "queued" && !n.pausedByCaller)) && !this.away(n)))) return "busy";
     if ([...this.turns.keys()].some(id => !live.some(n => n.id === id))) return "busy";
     return live.length > 0 ? "parked" : "idle";
   }
@@ -386,6 +388,22 @@ export class Runtime {
     this.dispatchDue();
   }
 
+  controlQueued(id: string, change: { paused: boolean } | { revision: string }): boolean {
+    const node = this.store.get(id);
+    if (!node?.parentId || node.status !== "queued" || node.executions > 0) return false;
+    let detail: string;
+    if ("paused" in change) {
+      if (Boolean(node.pausedByCaller) === change.paused) return false;
+      node.pausedByCaller = change.paused;
+      detail = change.paused ? "caller paused dispatch" : "caller resumed dispatch";
+    } else {
+      node.callerRevision = clip(change.revision, BRIEF_MAX);
+      detail = "caller revised brief";
+    }
+    this.store.update(node, { kind: "caller_control", at: this.clock.now(), detail });
+    return true;
+  }
+
   private dispatchDue(): void {
     const live = this.store.all({ nonTerminal: true });
     const busyThreads = new Set(live.filter(n => n.status === "running").map(n => n.assignee.destination.threadId));
@@ -393,6 +411,7 @@ export class Runtime {
       if (snapshot.status !== "queued" && snapshot.status !== "resume") continue;
       const n = this.store.get(snapshot.id);
       if (!n || (n.status !== "queued" && n.status !== "resume")) continue;
+      if (n.status === "queued" && n.pausedByCaller) continue;
       if (n.status === "resume" && n.restart !== "rerun" && !this.resumeReason(n)) {
         n.status = "waiting";
         this.store.update(n, { kind: "waiting", at: this.clock.now(), detail: "waiting: nothing left to resume for" });

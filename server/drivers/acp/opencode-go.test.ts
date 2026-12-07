@@ -1442,6 +1442,37 @@ describe("OpenCode access to folders OpenMaus owns", () => {
       await removeTempDir(scratch);
     }
   });
+
+  it("keeps provider-private task spawning out of voice-scoped OpenCode turns", async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "omb-opencode-voice-workers-"));
+    const dump = join(scratch, "env.json");
+    const driver = createOpenCodeDriver(async () => catalog("opencode/big-pickle"));
+    const instance = await driver.create({
+      instanceId: "opencode-voice-workers", displayName: "OpenCode", enabled: true,
+      config: { cli: FAKE_CLI, fullAuto: false, workspace: scratch },
+      environment: {
+        HOME: scratch, XDG_CONFIG_HOME: scratch, XDG_DATA_HOME: scratch,
+        FAKE_ACP_MODELS: "opencode/big-pickle", FAKE_ACP_DUMP: dump,
+        OPENCODE_PERMISSION: JSON.stringify({ task: "allow", websearch: "ask" }),
+      },
+    });
+    const recorder = recordEvents(instance.adapter);
+    try {
+      await instance.adapter.sendTurn({
+        threadId: "voice-work", botId: "bot-7", text: "Create a worker", model: "opencode/big-pickle", approvalMode: "ask",
+        voiceWrite: { targets: [], verified: () => {} },
+      });
+      expect(await recorder.until((event) => event.type === "turn.completed")).toMatchObject({ ok: true });
+      const { env } = JSON.parse(readFileSync(dump, "utf8")) as { env: Record<string, string> };
+      expect(JSON.parse(env.OPENCODE_PERMISSION)).toMatchObject({
+        task: "deny", external_directory: "deny", edit: "ask", bash: "ask", websearch: "ask",
+      });
+    } finally {
+      recorder.stop();
+      await instance.dispose();
+      await removeTempDir(scratch);
+    }
+  });
 });
 
 describe("OpenCode session variants", () => {

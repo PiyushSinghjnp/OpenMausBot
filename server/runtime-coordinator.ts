@@ -121,6 +121,8 @@ export function view(a: Assignment, parent?: Assignment): HandoffView {
   if (a.cards !== undefined) node.cards = a.cards;
   if (a.continuation !== undefined) node.continuation = { ...a.continuation };
   if (a.goalRunId !== undefined) node.goalRunId = a.goalRunId;
+  if (a.voiceRequestId !== undefined) node.voiceRequestId = a.voiceRequestId;
+  if (a.status === "queued" && a.pausedByCaller) node.pausedByCaller = true;
   if (a.parentId !== undefined) node.parentId = a.parentId;
   if (groupId !== undefined) node.groupId = groupId;
   if (a.batchKey !== undefined) node.requestBatchKey = a.batchKey;
@@ -334,7 +336,7 @@ export class RuntimeCoordinator implements Coordinator {
       assignee, mode, reply, brief: text, rework,
       ...(own ? { ownThread: true } : {}),
       ...(options.doneWhen ? { doneWhen: options.doneWhen } : {}),
-      levels: { own: level.level, ...(level.chief !== undefined ? { chief: level.chief } : {}) },
+      levels: root.voiceRequestId ? { own: "ask" } : { own: level.level, ...(level.chief !== undefined ? { chief: level.chief } : {}) },
       ...(level.driverKind !== undefined ? { driverKind: level.driverKind } : {}),
       ...(target.groupId && requestBatchKey ? { batchKey: requestBatchKey } : {}),
       ...(fanOut ? { fanOut } : {}),
@@ -414,6 +416,7 @@ export class RuntimeCoordinator implements Coordinator {
       level: req.level,
       ...(opener?.requester.kind === "external_runtime" ? { reply: "poll" as const } : {}),
       ...(req.goalRunId ? { goalRunId: req.goalRunId } : {}),
+      ...(req.voiceRequestId ? { voiceRequestId: req.voiceRequestId } : {}),
     });
     return this.project(row);
   }
@@ -523,6 +526,16 @@ export class RuntimeCoordinator implements Coordinator {
     try { this.stopFor(STOPPED_BY_USER, () => this.runtime.cancel(id, STOPPED_BY_USER, "stopped")); } finally { this.stoppingHandoff = outer; }
     if (root) this.rememberStop(root, work, true);
     return "stopped";
+  }
+
+  pauseHandoff(id: string, paused: boolean): boolean {
+    this.ready();
+    return this.runtime.controlQueued(id, { paused });
+  }
+
+  reviseQueuedHandoff(id: string, text: string): boolean {
+    this.ready();
+    return this.runtime.controlQueued(id, { revision: text });
   }
 
   /** Runs a stop with its cause. A teammate's turn it ends stops that teammate's thread as well (the host's abort handler

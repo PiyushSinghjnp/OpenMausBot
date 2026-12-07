@@ -1,5 +1,20 @@
 # Gemini 4 Live audit results
 
+## Individual live worker control
+
+| Coverage | Expected behavior and evidence | Result |
+| --- | --- | --- |
+| Worker references | Resolve a fresh caller request against current worker IDs, titles and numbers. Reject mismatched IDs, compound targets, conditional cancellation and discussion mistaken for a command. `server/live-worker-target.test.ts` | PASS |
+| Queued controls and recovery | A held worker survives a runtime reopen. A sibling dispatches independently. A saved revision reaches only the selected worker when its dispatch resumes. `server/runtime/runtime.test.ts` | PASS |
+| Descendant approvals | A voice tree keeps explicit approval for both direct and nested workers even when the configured bot and chief levels allow full access. The additional focused coordinator case passed. | PASS |
+| A03/A06/A07/A08 | Three managed assignments ran concurrently, including a nested worker. Their identities survived a new call. A model-supplied mismatched ID was rejected. The nested worker's engine received the revision, one sibling was cancelled, and the others kept running. The original call's thread received the scoped completion update. An unrelated call could neither read nor change the worker. `scripts/testing/live-gemini.audit.e2e.test.ts` with a mock provider and blocked engine. | PASS |
+| Full Gemini fixture audit | All nine cases passed, including the worker scenario and the existing 20 idle and 20 blocked-compute turns. | PASS |
+| Existing call and runtime regression | Replay and original task controls, narration, Gemini relay, OpenCode permissions and coordinator tests. Nine files reported 623 passes and four conditional skips. | PASS with skips |
+| Build and UI preservation | Type checking, lint, Vite's renderer build and the final server build exited successfully. The diff contains provider and runtime logic and no component, stylesheet or layout changes. | PASS |
+| Provider and physical audio | Verify the worker tools with the installed Gemini Live and OpenCode providers over a physical call. This change was exercised with isolated local provider fixtures. | Unverified |
+
+Windows reported existing temporary-directory cleanup warnings in the coordinator suite. The assertions ran to completion.
+
 ## Incremental development branch
 
 | Check | Result | Evidence |

@@ -63,6 +63,7 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
   let harness: VerificationServer | undefined;
   let scratch = "";
   let gate = "";
+  let steerLog = "";
   let resources: unknown;
   const provider = createServer(async (req, res) => {
     let raw = "";
@@ -132,7 +133,8 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
       audio.finish();
       return audio.playedAt;
     };
-    const tool = (id: string, name = "delegate") => current().receive({ toolCall: { functionCalls: [{ id, name, args: { request: "UNTRUSTED MODEL REWRITE" } }] } });
+    const tool = (id: string, name = "delegate", args: Record<string, unknown> = { request: "UNTRUSTED MODEL REWRITE" }) =>
+      current().receive({ toolCall: { functionCalls: [{ id, name, args }] } });
     return { call, transport, audio, sockets, current, allPackets, workUpdates, toolResponse, speak, answer, tool, relayedCommands,
       async stop() { voice.close(); await read(await api("POST", "/api/live/call/end", { callId: call.callId })); } };
   }
@@ -140,14 +142,101 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
   beforeAll(async () => {
     scratch = mkdtempSync(join(tmpdir(), "omb-gemini-audit-"));
     gate = join(scratch, "release-compute");
+    steerLog = join(scratch, "steered.jsonl");
     await new Promise<void>((resolve, reject) => { provider.once("error", reject); provider.listen(0, "127.0.0.1", resolve); });
     const address = provider.address();
     if (!address || typeof address === "string") throw new Error("fixture provider missing TCP address");
     const tools = join(scratch, "compute-tools.json");
     writeFileSync(tools, JSON.stringify({ "Green Birch reminder": [{ server: "agents", name: "check_back", input: { when: "in 20 minutes", note: "Green Birch fixture reminder" } }] }));
-    harness = await launchVerificationServer({ ...process.env, OMB_GEMINI_LIVE_URL: `http://127.0.0.1:${address.port}`, FAKE_CLAUDE_MODE: "slow", FAKE_CLAUDE_SLOW_FINISH_GATE: gate, FAKE_CLAUDE_TOOL_CALLS_FILE: tools });
+    harness = await launchVerificationServer({ ...process.env, OMB_GEMINI_LIVE_URL: `http://127.0.0.1:${address.port}`, FAKE_CLAUDE_MODE: "slow", FAKE_CLAUDE_SLOW_FINISH_GATE: gate, FAKE_CLAUDE_TOOL_CALLS_FILE: tools, FAKE_CLAUDE_STEER_LOG: steerLog });
     await read(await api("PATCH", "/api/live/settings", { provider: "gemini", freeTalk: true, readTypedReplies: true }));
   }, 150_000);
+
+  it("A03/A06/A08 addresses real coordinator workers individually across a new call", async () => {
+    const previousGate = existsSync(gate) ? readFileSync(gate) : undefined;
+    rmSync(gate, { force: true });
+    const bot = await newBot("Voice coordinating bot");
+    const alpha = await newBot("Fixture researcher");
+    const beta = await newBot("Fixture reviewer");
+    const verifier = await newBot("Fixture verifier");
+    const tools = join(scratch, "compute-tools.json");
+    const original = readFileSync(tools, "utf8");
+    writeFileSync(tools, JSON.stringify({ ...JSON.parse(original),
+      "Inspect the reed samples": [{ server: "agents", name: "coordinate_bots", input: {
+        bot_ids: [verifier.id], message: "Check the counting method.", thread: "new", title: "Counting method",
+      } }],
+      "Separate Riverbank workers": [
+        { server: "agents", name: "coordinate_bots", input: { bot_ids: [alpha.id], message: "Inspect the reed samples.", thread: "new", title: "Riverbank fact check" } },
+        { server: "agents", name: "coordinate_bots", input: { bot_ids: [beta.id], message: "Verify the second riverbank fact.", thread: "new", title: "Riverbank source review" } },
+      ],
+    }));
+    let conversation = await startCall(bot);
+    let serial = 0;
+    type Worker = { workerId: string; taskId: string; ordinal: number; parentWorkerId?: string; name?: string; title?: string; status: string; models: { nextTask?: string }; controls: { cancel: boolean } };
+    const ask = async (tool: string, args: Record<string, unknown>, text?: string) => {
+      const id = `worker-call-${++serial}`;
+      if (text) conversation.speak(text, () => conversation.tool(id, tool, args));
+      else conversation.tool(id, tool, args);
+      await expect.poll(() => conversation.toolResponse(id).length, { timeout: 20_000 }).toBe(1);
+      conversation.answer("Fixture voice reply");
+      return conversation.toolResponse(id)[0]!.response.result;
+    };
+    const workersOf = async (args: Record<string, unknown> = {}) => {
+      const receipt = await ask("get_task_status", args);
+      const records = receipt.split("\n").at(-1)?.split("instructions: ")[1];
+      return { receipt, workers: records ? (JSON.parse(records) as { workers: Worker[] }).workers : [] };
+    };
+    try {
+      expect(await ask("delegate", {}, "Separate Riverbank workers. Have each independently check one fact.")).toContain("was accepted");
+      await expect.poll(async () => (await workersOf()).workers.filter((worker) => worker.status === "running").length, { timeout: 30_000 }).toBe(3);
+      const { workers } = await workersOf();
+      const first = workers.find(({ name }) => name === "Fixture researcher")!;
+      const second = workers.find(({ name }) => name === "Fixture reviewer")!;
+      const nested = workers.find(({ name }) => name === "Fixture verifier")!;
+      expect(first.controls.cancel).toBe(true);
+      expect(second.models.nextTask).toBeTruthy();
+      expect(first.taskId).toBe(second.taskId);
+      expect(nested).toMatchObject({ taskId: first.taskId, parentWorkerId: first.workerId });
+      expect(second.title).toBeTruthy();
+      expect((await workersOf({ terms: "second worker" })).workers.map((worker) => worker.workerId)).toEqual([workers.find(({ ordinal }) => ordinal === 2)!.workerId]);
+      expect(await ask("pause_worker", { workerId: first.workerId }, `Pause worker ${first.ordinal}`)).toContain("cannot be suspended");
+      expect(await ask("cancel_task", { workerId: first.workerId }, `Stop only worker ${second.ordinal}`)).toContain("No work was changed");
+      await conversation.stop();
+      conversation = await startCall(bot);
+      expect((await workersOf()).workers.map((worker) => worker.workerId)).toEqual(workers.map(({ workerId }) => workerId));
+      const revision = "check the sample count independently";
+      expect(await ask("revise_task", { workerId: nested.workerId }, `Change the instructions for worker ${nested.ordinal} to ${revision}.`))
+        .toContain("accepted the revised instructions");
+      await expect.poll(() => existsSync(steerLog) && readFileSync(steerLog, "utf8").includes(revision)).toBe(true);
+      expect(await ask("cancel_task", {}, `Could you stop only worker ${second.ordinal}?`)).toContain("Cancellation was recorded");
+      expect((await workersOf({ workerId: first.workerId })).workers[0]?.status).toBe("running");
+      expect((await workersOf({ workerId: second.workerId })).workers[0]?.status).toBe("cancelled");
+      expect((await workersOf({ workerId: nested.workerId })).workers[0]?.status).toBe("running");
+      const playedBeforeQuestion = conversation.audio.played;
+      conversation.speak("What is the color of the sky?");
+      conversation.answer("The fixture sky is blue.");
+      expect(conversation.audio.played).toBeGreaterThan(playedBeforeQuestion);
+      writeFileSync(gate, "release");
+      await expect.poll(async () => (await workersOf({ workerId: first.workerId })).workers[0]?.status, { timeout: 25_000 }).toBe("completed");
+      const outcome = await workersOf({ workerId: first.workerId });
+      expect(outcome.receipt).toContain('"externalActionVerified":false');
+      await expect.poll(() => conversation.workUpdates().filter((update) => update.text.includes(first.workerId) && update.text.includes("finished its agent turn")).length).toBe(1);
+      await conversation.stop();
+      conversation = await startCall(await newBot("Unrelated fixture chat"));
+      expect((await workersOf({ workerId: first.workerId })).workers).toEqual([]);
+      expect(await ask("cancel_task", { workerId: first.workerId }, `Stop worker ${first.workerId}`)).toContain("No work was changed");
+    } finally {
+      writeFileSync(gate, "release");
+      writeFileSync(tools, original);
+      try {
+        await conversation.stop();
+        await expect.poll(() => busy(bot.id), { timeout: 25_000 }).toBe(false);
+      } finally {
+        if (previousGate) writeFileSync(gate, previousGate);
+        else rmSync(gate, { force: true });
+      }
+    }
+  }, 120_000);
 
   afterAll(async () => {
     if (harness) await harness.close();

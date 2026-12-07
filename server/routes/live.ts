@@ -44,7 +44,7 @@ const relayEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("voiceOutput"), segmentId, text: z.string().min(1).max(2_000) }).strict(),
   z.object({ type: z.literal("spoke"), startMs: relayMs, endMs: relayMs }).strict(),
   z.object({ type: z.literal("delegate"), id: z.string().regex(/^[\w.:-]{1,120}$/), atMs: relayMs, segmentId: segmentId.optional() }).strict(),
-  z.object({ type: z.literal("voiceQuery"), id: z.string().regex(/^[\w.:-]{1,120}$/), query: z.enum(["status", "recent", "recall", "cancel", "revise"]),
+  z.object({ type: z.literal("voiceQuery"), id: z.string().regex(/^[\w.:-]{1,120}$/), query: z.enum(["status", "recent", "recall", "cancel", "revise", "pause", "resume"]),
     taskId: segmentId.optional(), workerId: segmentId.optional(), segmentId: segmentId.optional(), terms: z.string().trim().min(3).max(160).optional() }).strict(),
   z.object({ type: z.literal("narrationCheckpoint"), checkpoint: narrationCheckpointSchema }).strict(),
   z.object({ type: z.literal("ended"), reason: z.string().regex(/^[a-z_]{0,40}$/) }).strict(),

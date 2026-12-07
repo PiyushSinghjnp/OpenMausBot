@@ -211,7 +211,7 @@ export type LiveFishRelayEvent =
   | { type: "voiceOutput"; segmentId: string; text: string }
   | { type: "spoke"; startMs: number; endMs: number }
   | { type: "delegate"; id: string; atMs: number; segmentId?: string }
-  | { type: "voiceQuery"; id: string; query: "status" | "recent" | "recall" | "cancel" | "revise"; taskId?: string; workerId?: string; segmentId?: string; terms?: string }
+  | { type: "voiceQuery"; id: string; query: "status" | "recent" | "recall" | "cancel" | "revise" | "pause" | "resume"; taskId?: string; workerId?: string; segmentId?: string; terms?: string }
   | { type: "narrationCheckpoint"; checkpoint: LiveNarrationCheckpoint }
   | { type: "ended"; reason: string }
   | { type: "error"; code: string };

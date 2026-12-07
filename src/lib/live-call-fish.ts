@@ -2,7 +2,7 @@
 // the call only through what this relays to POST /api/live/relay, and the bot's replies come back the same way.
 import type { AgentSessionCallbacks } from "@fishaudio/agent-client";
 import type { LiveFishRelayCommand, LiveFishRelayEvent, LiveFishSessionToken, LiveNarrationCheckpoint } from "../../shared/wire";
-import { LIVE_VOICE_CONTEXT_PREFIX, LIVE_VOICE_HISTORY_TOOL, LIVE_VOICE_STATUS_TOOL, LIVE_VOICE_MEMORY_TOOL, LIVE_VOICE_CANCEL_TOOL, LIVE_VOICE_REVISE_TOOL } from "../../shared/live-call";
+import { LIVE_VOICE_CONTEXT_PREFIX, LIVE_VOICE_HISTORY_TOOL, LIVE_VOICE_STATUS_TOOL, LIVE_VOICE_MEMORY_TOOL, LIVE_VOICE_CANCEL_TOOL, LIVE_VOICE_REVISE_TOOL, LIVE_VOICE_PAUSE_TOOL, LIVE_VOICE_RESUME_TOOL } from "../../shared/live-call";
 
 /** The client tool the Fish agent calls to delegate; set up on the agent as a client tool with `expects_response`. */
 export const FISH_DELEGATE_TOOL = "delegate";
@@ -147,6 +147,8 @@ export class FishCall<S extends RelaySession = LiveFishSessionToken> {
           [LIVE_VOICE_STATUS_TOOL]: (params: Record<string, unknown>, context: { callId: string }) => this.voiceQuery(context.callId, "status", params),
           [LIVE_VOICE_CANCEL_TOOL]: (params: Record<string, unknown>, context: { callId: string }) => this.voiceQuery(context.callId, "cancel", params),
           [LIVE_VOICE_REVISE_TOOL]: (params: Record<string, unknown>, context: { callId: string }) => this.voiceQuery(context.callId, "revise", params),
+          [LIVE_VOICE_PAUSE_TOOL]: (params: Record<string, unknown>, context: { callId: string }) => this.voiceQuery(context.callId, "pause", params),
+          [LIVE_VOICE_RESUME_TOOL]: (params: Record<string, unknown>, context: { callId: string }) => this.voiceQuery(context.callId, "resume", params),
           [LIVE_VOICE_MEMORY_TOOL]: (params: Record<string, unknown>, context: { callId: string }) => this.voiceQuery(context.callId, "recall", params),
           [LIVE_VOICE_HISTORY_TOOL]: (_params: Record<string, unknown>, context: { callId: string }) => this.voiceQuery(context.callId, "recent"),
         } : {}),
@@ -272,12 +274,12 @@ export class FishCall<S extends RelaySession = LiveFishSessionToken> {
     return receipt.then((content) => content ?? "I am working on it; the result will follow as an update.");
   }
 
-  private voiceQuery(id: string, query: "status" | "recent" | "cancel" | "recall" | "revise", params?: Record<string, unknown>): Promise<unknown> {
+  private voiceQuery(id: string, query: Extract<LiveFishRelayEvent, { type: "voiceQuery" }>["query"], params?: Record<string, unknown>): Promise<unknown> {
     const identifier = (value: unknown) => typeof value === "string" && /^[\w.:-]{1,80}$/.test(value) ? value : undefined;
     const taskId = identifier(params?.taskId), workerId = identifier(params?.workerId);
     const terms = typeof params?.terms === "string" ? params.terms.trim().slice(0, 160) : undefined;
     return this.requestVoiceReceipt({ type: "voiceQuery", id, query, ...(taskId ? { taskId } : {}), ...(workerId ? { workerId } : {}),
-      ...(terms && terms.length >= 3 ? { terms } : {}), ...(query === "cancel" || query === "recall" || query === "revise" ? { segmentId: this.latestSegment } : {}) });
+      ...(terms && terms.length >= 3 ? { terms } : {}), ...(query !== "status" && query !== "recent" ? { segmentId: this.latestSegment } : {}) });
   }
 
   private async requestVoiceReceipt(event: Extract<LiveFishRelayEvent, { type: "delegate" | "voiceQuery" }>): Promise<string> {

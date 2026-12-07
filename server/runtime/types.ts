@@ -111,6 +111,10 @@ export interface Assignment {
   /** A root that is one step of a room goal run (the run's id): it neither parks nor continues in
    * place and is not run again after a restart. Never changed after begin. */
   goalRunId?: string;
+  /** Canonical chat request that opened a native voice tree. Set on its root only. */
+  voiceRequestId?: string;
+  pausedByCaller?: boolean;
+  callerRevision?: string;
   status: Status;
   outcome?: Outcome;
   outcomeDetail?: string;
@@ -202,7 +206,7 @@ export interface TurnEvidence {
 export type EventKind =
   | "enqueued" | "refused" | "admitted" | "started" | "progress" | "parked" | "answered"
   | "waiting" | "resume_due" | "settled" | "reported" | "woken" | "cancelled"
-  | "restart_reconciled" | "budget" | "stalled" | "continued" | "held" | "reminded";
+  | "restart_reconciled" | "budget" | "stalled" | "continued" | "held" | "reminded" | "caller_control";
 
 export interface AssignmentEvent {
   id: number;

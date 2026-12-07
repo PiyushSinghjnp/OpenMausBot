@@ -90,6 +90,35 @@ type EnqueueResult = ReturnType<Runtime["enqueue"]>;
 const invariants = (w: World) => expect(checkInvariants(w.store, w.runner.live())).toEqual([]);
 
 describe("Runtime: one tree, one lane", () => {
+  it("persists a caller's queued worker controls and resumes only that worker", async () => {
+    const w = world();
+    const root = w.runtime.begin(beginReq({ voiceRequestId: "canonical-voice-message" }));
+    const paused = ok(w.runtime.enqueue(toBot("research", root.id)));
+    const sibling = ok(w.runtime.enqueue(toBot("review", root.id)));
+    expect(w.runtime.controlQueued(paused.id, { paused: true })).toBe(true);
+    expect(w.runtime.controlQueued(paused.id, { revision: "Use the second source too." })).toBe(true);
+    expect(w.runtime.controlQueued(root.id, { paused: true })).toBe(false);
+    w.runtime.end(root.id, { ok: true, text: "Workers dispatched" });
+
+    const restarted = world(undefined, {}, w.store);
+    expect(restarted.store.get(root.id)?.voiceRequestId).toBe("canonical-voice-message");
+    expect(restarted.store.get(paused.id)).toMatchObject({ pausedByCaller: true, callerRevision: "Use the second source too.", brief: paused.brief });
+    restarted.runtime.tick();
+    expect(restarted.runner.runs.map(({ a }) => a.id)).toEqual([sibling.id]);
+    expect(restarted.runtime.controlQueued(sibling.id, { paused: true })).toBe(false);
+    await flush();
+    expect(restarted.store.get(sibling.id)?.status).toBe("completed");
+    expect(restarted.store.get(paused.id)?.status).toBe("queued");
+    expect(restarted.runtime.controlQueued(paused.id, { paused: false })).toBe(true);
+    restarted.runtime.tick();
+    expect(restarted.runner.runs[1]?.input.envelope).toContain("Use the second source too.");
+    expect(restarted.runner.runs[1]?.input.envelope).toContain(paused.brief);
+    await flush();
+    expect(restarted.store.get(paused.id)?.status).toBe("completed");
+    expect(restarted.store.events(paused.id).filter((event) => event.kind === "caller_control")).toHaveLength(3);
+    invariants(restarted);
+  });
+
   it("runs a child, reports it once, then wakes the root with the settled children in one resume turn", async () => {
     const w = world();
     const root = w.runtime.begin(beginReq());
