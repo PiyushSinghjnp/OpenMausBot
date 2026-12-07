@@ -510,6 +510,8 @@ export interface WireMessage extends ServerTextLine, HelperIntroField, SetupCard
   /** A user-role message that arrived through the server's HTTP API
    * ("api"), or a request a person spoke on a Live call ("call"). */
   via?: "api" | "call"; /** A `via: "api"` line sent with a Bot API key its owner marked as acting for them: their request, at the bot's level. */ apiAsOwner?: true;
+  /** A finalized Gemini conversation turn. Its role identifies the caller or the conversational model. */
+  voiceTurn?: { callId: string; segmentId: string };
   /** The Live call a "call" line was spoken on (LiveCallState.callId). Set
    * only on user messages with `via: "call"`; a turn's own messages point
    * at their request through `requestMessageId` instead. */
