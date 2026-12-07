@@ -78,10 +78,11 @@ export interface LiveCallDeps {
   recordVoice?(input: { auth: RequestAuth; botId: string; threadId: string; callId: string; segmentId: string; role: "user" | "bot"; text: string }): string | undefined;
   recentVoiceHistory?(threadId: string): readonly { role: "user" | "assistant"; text: string }[];
   verifiedEffects?(scope: LiveReceiptScope): readonly LiveExecutionEffect[];
+  runtimeOutcome?(input: { auth: RequestAuth; botId: string; threadId: string; requestId: string }): "running" | "completed" | "failed" | "cancelled" | undefined;
   scopedTasks?(input: { auth: RequestAuth; botId: string; threadId: string; taskId?: string; workerId?: string; workerRef?: string }): unknown;
   cancelVoiceTask?(input: { auth: RequestAuth; botId: string; threadId: string; taskId: string; queued: boolean }): Promise<string>;
   reviseVoiceTask?(input: { auth: RequestAuth; botId: string; threadId: string; taskId: string; text: string }): Promise<string>;
-  controlVoiceWorker?(input: { auth: RequestAuth; botId: string; threadId: string; taskId?: string; workerId?: string; action: LiveWorkerAction; text: string }): Promise<string | undefined>;
+  controlVoiceWorker?(input: { auth: RequestAuth; botId: string; threadId: string; taskId?: string; workerId?: string; action: LiveWorkerAction; text: string; sourceId: string }): Promise<string | undefined>;
   recallVoice?(input: { auth: RequestAuth; botId: string; threadId: string; terms: string }): unknown;
   narrationCheckpoints?: ReturnType<typeof import("./live-narration-checkpoints.ts").createLiveNarrationCheckpoints>;
   voiceScopeRefusal?(input: { auth: RequestAuth; botId: string; threadId: string; text: string }): Promise<string | null>;
@@ -245,6 +246,32 @@ export class LiveCallController {
     if (!text) return;
     rememberNativeId(call.native.reportedWorkers, workerId);
     this.append(call, "commentary", text, null);
+  }
+
+  runtimeChanged(threadId: string): void {
+    const call = this.call;
+    if (call?.native && call.state.threadId === threadId) this.soon(call, () => this.reconcileNativeWork(call));
+  }
+
+  private reconcileNativeWork(call: Call): void {
+    if (!call.native || !this.deps.runtimeOutcome || this.call !== call || call.goodbye || call.state.status !== "live" ||
+        this.deps.signedIn?.(call.auth) === false) return;
+    const updated = new Set<string>();
+    for (const task of call.native.work.values()) {
+      const requestId = task.messageId;
+      if (task.status !== "running" || !requestId) continue;
+      const outcome = this.deps.runtimeOutcome({ auth: call.auth, ...call.state, requestId });
+      if (!outcome || outcome === "running") continue;
+      task.status = outcome;
+      call.pendingCall.delete(task.taskId);
+      call.pendingCall.delete(requestId);
+      if (updated.has(requestId)) continue;
+      updated.add(requestId);
+      call.stats.replies += 1;
+      const content = outcome === "cancelled" ? "Execution outcome: this task was cancelled."
+        : spokenExecutionOutcome(outcome === "completed", this.effects(call, requestId));
+      this.append(call, "commentary", content, null);
+    }
   }
 
   relayAuthorized(sessionId: string, auth: RequestAuth, device?: string): boolean {
@@ -734,6 +761,7 @@ export class LiveCallController {
         if (native.work.size <= 200) break;
         if (task.status !== "running" && task.status !== "queued") native.work.delete(key);
       }
+      this.reconcileNativeWork(call);
     } catch (error) {
       if (error instanceof LiveCallSignedOutError) this.endSignedOut(call, null);
       else this.nativeReceipt(call, id, "The agent could not accept that request. Check the chat for its current state.");
@@ -763,7 +791,7 @@ export class LiveCallController {
       if (!confirmsWorkerAction(source.text, query)) return this.nativeReceipt(call, id, "Ask the caller to explicitly confirm what to do and which task it applies to.");
       if (this.deps.controlVoiceWorker) {
         source.used = true;
-        const workerResult = await this.deps.controlVoiceWorker({ auth: call.auth, ...call.state, taskId, workerId, action: query, text: source.text });
+        const workerResult = await this.deps.controlVoiceWorker({ auth: call.auth, ...call.state, taskId, workerId, action: query, text: source.text, sourceId: source.messageId });
         if (workerResult) return this.nativeReceipt(call, id, workerResult);
         source.used = false;
       }
@@ -943,6 +971,10 @@ export class LiveCallController {
     if (activity === "idle") call.workStartedAt = null;
     if (was === "idle" || activity !== "idle" || call.goodbye) return;
     this.forgetUnqueued(call);
+    if (call.native && this.deps.runtimeOutcome) {
+      this.reconcileNativeWork(call);
+      return;
+    }
     if (call.approval || call.question || call.queuedIds.size) return;
     if (!call.pendingCall.size && !call.claimNextTerminal) return;
     call.pendingCall.clear();
@@ -1098,6 +1130,10 @@ export class LiveCallController {
       return;
     }
     if (call.native) {
+      if (work.some(({ messageId }) => messageId && this.deps.runtimeOutcome?.({ auth: call.auth, ...call.state, requestId: messageId }))) {
+        this.reconcileNativeWork(call);
+        return;
+      }
       for (const task of work) {
         task.status = message.turnSucceeded ? "completed" : "failed";
         call.pendingCall.delete(task.taskId);

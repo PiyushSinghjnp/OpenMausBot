@@ -55,6 +55,9 @@ export interface BeginRequest {
 const BRIEF_MAX = 12_000;
 const RESULT_MAX = 12_000;
 const DETAIL_MAX = 400;
+export function sameDependencies(a: readonly string[] = [], b: readonly string[] = []): boolean {
+  return a.length === b.length && a.every((id) => b.includes(id));
+}
 /** Ticks a settlement the store refused is retried on; past them it is dropped, so the tree's own expiry ends it. */
 const SETTLE_RETRIES = 5;
 /** progress() runs once per runtime event; lastActivityAt catches up at this cadence, not per event. */
@@ -120,6 +123,10 @@ export class Runtime {
       for (const snapshot of live) {
         const n = this.store.get(snapshot.id);
         if (!n || isTerminal(n)) continue;
+        if (n.runningRevision?.state === "submitted") {
+          n.runningRevision = { ...n.runningRevision, state: "uncertain", at: now };
+          this.store.update(n, { kind: "caller_control", at: now, detail: `revision uncertain: ${n.runningRevision.sourceId}` });
+        }
         if (n.status === "needs_input") {
           this.store.update(n, { kind: "restart_reconciled", at: now, detail: "needs_input: parked again" });
           this.touch(n);
@@ -234,6 +241,14 @@ export class Runtime {
     const lineage = parent ? path(this.store, parent) : [];
     const root = lineage[0];
     const target = req.assignee;
+    const dependsOn = [...new Set(req.dependsOn)];
+    if (dependsOn.length && (!parent || mode === "notify" || reply === "none" ||
+      dependsOn.some(id => {
+        const prerequisite = this.store.get(id);
+        return prerequisite?.parentId !== parent.id || prerequisite.reply === "none";
+      }))) {
+      return refuse("Prerequisites must be existing assignments from this same requester that report back.");
+    }
     let sameCall = false;
     const ancestors = ownThread(lineage, target, req.ownThread) ? lineage.slice(0, -1) : lineage;
     // Work that would wait on an ancestor's completion closes the wait cycle the delegation already opened; a reply
@@ -245,7 +260,8 @@ export class Runtime {
     if (parent) {
       const siblings = this.store.children(parent.id);
       const existing = siblings.findLast(c => c.brief === brief && c.mode === mode && c.assignee.botId === target.botId &&
-        c.assignee.destination.threadId === target.destination.threadId && c.assignee.destination.groupId === target.destination.groupId);
+        c.assignee.destination.threadId === target.destination.threadId && c.assignee.destination.groupId === target.destination.groupId &&
+        sameDependencies(c.dependsOn, dependsOn));
       if (existing && !(req.rework && isTerminal(existing))) return { ok: true, assignment: existing, duplicate: true };
       if (parent.depth + 1 > this.limits.depth) return refuse(`Assignment depth limit reached (${this.limits.depth})`);
       sameCall = req.fanOut !== undefined && siblings.some(c => c.fanOut === req.fanOut);
@@ -265,6 +281,7 @@ export class Runtime {
       id: randomUUID(), rootId: parent ? parent.rootId : "", ...(parent ? { parentId: parent.id } : {}), depth: parent ? parent.depth + 1 : 0,
       origin: root ? root.origin : req.origin, requester: req.requester, assignee: target, mode,
       reply, brief, ...(req.doneWhen ? { doneWhen: req.doneWhen } : {}),
+      ...(dependsOn.length ? { dependsOn } : {}),
       status: "queued", level, levelSource: source, executions: 0, restarts: 0, createdAt: now, lastActivityAt: now, result: "",
       rework: Boolean(req.rework), ...(req.approved !== undefined ? { approved: req.approved } : {}),
       ...(req.batchKey !== undefined ? { batchKey: req.batchKey } : {}), ...(req.fanOut !== undefined ? { fanOut: req.fanOut } : {}), version: 1,
@@ -287,7 +304,8 @@ export class Runtime {
     if (!this.opened) this.open();
     if (this.reportDue.size > 0) return "busy";
     const live = this.store.all({ nonTerminal: true });
-    if (live.some(n => n.status === "resume" || ((n.status === "running" || (n.status === "queued" && !n.pausedByCaller)) && !this.away(n)))) return "busy";
+    if (live.some(n => n.status === "resume" || ((n.status === "running" ||
+      (n.status === "queued" && !n.pausedByCaller && !this.dependencies(n).waiting)) && !this.away(n)))) return "busy";
     if ([...this.turns.keys()].some(id => !live.some(n => n.id === id))) return "busy";
     return live.length > 0 ? "parked" : "idle";
   }
@@ -334,7 +352,11 @@ export class Runtime {
     for (const snapshot of [...live].sort((a, b) => b.depth - a.depth)) {
       const n = this.store.get(snapshot.id);
       if (!n || isTerminal(n)) continue;
-      if (n.status === "queued" && !n.continuation && !this.away(n) && now - Math.max(this.since(n.lastActivityAt), this.heldAway.get(n.id) ?? 0) > this.limits.queueMs) {
+      const dependencies = n.status === "queued" ? this.dependencies(n) : undefined;
+      if (dependencies?.failed) {
+        this.cancelTree(n, `Prerequisite ${dependencies.failed} did not complete successfully`, "failed", "dependency_failed");
+      } else if (n.status === "queued" && !dependencies?.waiting && !n.continuation && !this.away(n) &&
+        now - Math.max(this.since(n.lastActivityAt), dependencies?.readyAt ?? 0, this.heldAway.get(n.id) ?? 0) > this.limits.queueMs) {
         this.cancelTree(n, n.executions > 0 ? "not resumed" : "never started", "failed", "expired");
       } else if (n.status === "needs_input" && this.inputExpires(n)) {
         this.chaseParked(n, now);
@@ -404,6 +426,32 @@ export class Runtime {
     return true;
   }
 
+  recordRevision(id: string, sourceId: string, state: NonNullable<Assignment["runningRevision"]>["state"]): boolean {
+    const node = this.store.get(id);
+    if (!node?.parentId) return false;
+    const current = node.runningRevision;
+    if (state === "submitted") {
+      if (node.status !== "running" || current?.state === "submitted" || current?.sourceId === sourceId ||
+          this.store.events(id).some(event => event.kind === "caller_control" && event.detail === `revision submitted: ${sourceId}`)) return false;
+    } else if (current?.state !== "submitted" || current.sourceId !== sourceId) return false;
+    const at = this.clock.now();
+    node.runningRevision = { sourceId, state, at };
+    this.store.update(node, { kind: "caller_control", at, detail: `revision ${state}: ${sourceId}` });
+    return true;
+  }
+
+  private dependencies(node: Assignment): { waiting: boolean; failed?: string; readyAt: number } {
+    let waiting = false;
+    let readyAt = 0;
+    for (const id of node.dependsOn ?? []) {
+      const prerequisite = this.store.get(id);
+      if (!prerequisite || (isTerminal(prerequisite) && prerequisite.status !== "completed")) return { waiting: false, failed: id, readyAt };
+      if (!isTerminal(prerequisite)) waiting = true;
+      readyAt = Math.max(readyAt, prerequisite.finishedAt ?? 0);
+    }
+    return { waiting, readyAt };
+  }
+
   private dispatchDue(): void {
     const live = this.store.all({ nonTerminal: true });
     const busyThreads = new Set(live.filter(n => n.status === "running").map(n => n.assignee.destination.threadId));
@@ -412,6 +460,8 @@ export class Runtime {
       const n = this.store.get(snapshot.id);
       if (!n || (n.status !== "queued" && n.status !== "resume")) continue;
       if (n.status === "queued" && n.pausedByCaller) continue;
+      const dependencies = this.dependencies(n);
+      if (dependencies.failed || dependencies.waiting) continue;
       if (n.status === "resume" && n.restart !== "rerun" && !this.resumeReason(n)) {
         n.status = "waiting";
         this.store.update(n, { kind: "waiting", at: this.clock.now(), detail: "waiting: nothing left to resume for" });
@@ -727,10 +777,10 @@ export class Runtime {
 
   /** Cancel this node and everything under it; abort running turns. A stop ends the node before what it handed on, so
    * each report under it already finds whose stop it was up the line. */
-  cancel(id: string, reason = STOPPED_BY_USER, outcome: "stopped" | "failed" = "stopped"): void {
+  cancel(id: string, reason = STOPPED_BY_USER, outcome: "stopped" | "failed" = "stopped", caller = false): void {
     const n = this.store.get(id);
     if (!n) return;
-    this.withBatch(() => outcome === "failed" ? this.cancelTree(n, reason, "failed", "interrupted") : this.stopTree(n, reason));
+    this.withBatch(() => outcome === "failed" ? this.cancelTree(n, reason, "failed", "interrupted") : this.stopTree(n, reason, caller));
   }
 
   /** The person stopped the requester's conversation, and stop means stop: everything it handed out ends with it, work
@@ -814,12 +864,13 @@ export class Runtime {
   }
 
   /** Stops `n`, then what it handed on, each down the line after the request it went down with. */
-  private stopTree(n: Assignment, reason: string): void {
+  private stopTree(n: Assignment, reason: string, caller = false): void {
     const fresh = this.store.get(n.id);
     if (!fresh || isTerminal(fresh)) return;
     const children = this.store.children(n.id).filter(child => !isTerminal(child));
+    if (caller) fresh.cancelledByCaller = true;
     this.settle(fresh, "cancelled", "stopped", reason);
-    for (const child of children) this.stopTree(child, STOPPED_WITH_REQUEST);
+    for (const child of children) this.stopTree(child, STOPPED_WITH_REQUEST, caller);
   }
 
   private settle(n: Assignment, status: TerminalStatus, outcome: Outcome, detail?: string, ownTurn = false): void {
@@ -839,7 +890,8 @@ export class Runtime {
         if (status === "completed" || !unattendedRoot(root)) this.renew(root, now);
         else {
           root.lastActivityAt = now;
-          if (status === "failed" && outcome !== "budget" && outcome !== "stopped" && detail !== STOPPED_WITH_REQUEST && root.budgets) root.budgets.failed = (root.budgets.failed ?? 0) + 1;
+          if (status === "failed" && outcome !== "budget" && outcome !== "stopped" && outcome !== "dependency_failed" &&
+              detail !== STOPPED_WITH_REQUEST && root.budgets) root.budgets.failed = (root.budgets.failed ?? 0) + 1;
         }
         this.store.update(root);
       }

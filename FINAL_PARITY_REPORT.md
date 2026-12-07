@@ -2,6 +2,8 @@
 
 ## Incremental upgrade qualification
 
+The isolated Windows desktop successfully executed a spoken two-worker plan with Gemini 4 Live and the selected Codex engine. The application ledger recorded the prerequisite, enforced the ordering and returned both results to the original chat. An OpenCode attempt reached its selected DeepSeek model and stopped on a provider authentication error. [Current tests](TEST_RESULTS.md)
+
 The development branch adds verified execution receipts, a scoped spoken file boundary, scheduler read-back, task and app-managed worker status and controls, bounded voice memory lookup, and durable paused narration recovery. This changes the current source findings for E05, C04, C10, P01, V04, V05, A06–A08, M06, S09 and S10. Historical scores below remain tied to the original real-world runs. The new automated evidence and remaining gaps are recorded separately. [Incremental implementation report](NEXT_IMPLEMENTATION_REPORT.md) · [Test results](TEST_RESULTS.md)
 
 Evidence paths outside this repository identify artifacts kept in the local audit workspace. The reports record the results and procedures.

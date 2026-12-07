@@ -182,7 +182,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "coordinate_bots",
-    description: "Use for work a teammate owns. The one way to hand work on: ask existing OpenMausBot teammates a question or assign them concrete work. Give 1-4 bot_ids from list_bots; they see only what you send, so include constraints and done_when, and pass files they need in files. In a room it goes to this room; elsewhere to your standing work thread with each teammate. Results return here and resume you, so end your turn after sending; on return, verify the outcome and send fixes with rework true. Never target whoever assigned you this work or anyone above it: end your turn and your reply reaches them. Never thank a finished teammate or repeat a refused call unchanged.",
+    description: "Assign work or ask a teammate. Use 1-4 IDs from list_bots and include constraints, done_when and needed files. Work goes to this room or your standing thread with the teammate. End your turn; results resume you here. Verify them and use rework true for corrections. End your turn to reply to your requester or their ancestors. Avoid acknowledgements to finished workers and unchanged retries after refusal.",
     inputSchema: { type: "object", additionalProperties: false, properties: {
       group_id: { type: "string", description: "Another room, from list_room_targets." },
       bot_ids: { type: "array", items: { type: "string", description: "A teammate's name, preferred, or its id from list_bots; an id's first 8 characters or more work too." }, minItems: 1, maxItems: 4, uniqueItems: true },
@@ -194,6 +194,7 @@ const TOOL_DEFINITIONS = [
       reply: { type: "string", enum: ["resume", "none"], description: "none: a one-way notice; nothing comes back." },
       consult: { type: "boolean", description: "True for a question answered from what they know, acting on nothing." },
       done_when: { type: "string", maxLength: HANDOFF_DONE_WHEN_MAX, description: `Required outcome, up to ${HANDOFF_DONE_WHEN_MAX} characters.` },
+      depends_on: { type: "array", uniqueItems: true, items: { type: "string" }, description: "Assignment IDs returned by earlier calls under this same request. Start after all finish successfully. Independent assignments can run in parallel." },
       answers: { type: "string", description: "Only to answer a teammate's question: the assignment id its note names; message is the answer." },
       files: { type: "array", items: { type: "string" }, maxItems: 5, description: "Paths as for attach_file, 100 MB together: copied into each teammate's inbox. Files a teammate attaches with attach_file come back with its result." },
     }, required: ["bot_ids", "message"] },
@@ -267,7 +268,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "start_thread",
     description:
-      "Use for separate jobs asked for, or a second model's opinion. Opens a job on yourself: one conversation with its own history and its own run, shown to the person as a row under you, without switching the person's selected conversation. Each job is its own (one review per pull request); for a second opinion, model_selection from list_models, report_back true. The title becomes the row's name, so make it short and specific, and write it as #Title when you mention it to the person; give complete instructions, since the run will not see this conversation. You can open at most five per turn; a self-opened job cannot open more jobs. This is not a teammate handoff: use coordinate_bots for teammates (thread \"new\" opens a fresh thread on them) and their automatic replies. If a call is refused, do not retry it: say what you still wanted opened.",
+      "Open a separate job on yourself without switching the selected conversation. Give a short title and complete instructions. Mention it as #Title. For a second opinion use model_selection from list_models and report_back true. Open up to five per turn. A self-opened job cannot open additional jobs. Use coordinate_bots for teammates. On refusal, tell the person what could not open.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -283,6 +284,7 @@ const TOOL_DEFINITIONS = [
           description: "Optional: ids (and effort) exactly as list_models gives them. Default: this conversation's model.",
         },
         report_back: { type: "boolean", description: "True: its result resumes you here; end your turn. Not in a room." },
+        depends_on: { type: "array", uniqueItems: true, items: { type: "string" }, description: "With report_back true, wait for these existing assignment IDs from the same request to finish successfully." },
       },
       required: ["title", "message"],
     },

@@ -81,6 +81,7 @@ export type Outcome =
   | "interrupted"      // a restart, reload or sleep cut it and it was not resumed again
   | "budget"
   | "provider_error"
+  | "dependency_failed"
   | "denied"           // a permission the level did not cover was refused
   | "expired"          // a wait on the person ran out: not run, not refused
   | "stopped"          // the person stopped it
@@ -108,13 +109,16 @@ export interface Assignment {
   brief: string;
   /** The requester's own completion criterion, if it gave one. */
   doneWhen?: string;
+  dependsOn?: string[];
   /** A root that is one step of a room goal run (the run's id): it neither parks nor continues in
    * place and is not run again after a restart. Never changed after begin. */
   goalRunId?: string;
   /** Canonical chat request that opened a native voice tree. Set on its root only. */
   voiceRequestId?: string;
   pausedByCaller?: boolean;
+  cancelledByCaller?: boolean;
   callerRevision?: string;
+  runningRevision?: { sourceId: string; state: "submitted" | "accepted" | "refused" | "uncertain"; at: number };
   status: Status;
   outcome?: Outcome;
   outcomeDetail?: string;
@@ -241,6 +245,7 @@ export interface EnqueueRequest {
   reply?: Reply;
   brief: string;
   doneWhen?: string;
+  dependsOn?: readonly string[];
   rework?: boolean;
   /** The requester's own level and, for a Chief lineage, the Chief
    * conversation's level, as the harness knows them. */

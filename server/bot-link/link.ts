@@ -585,7 +585,7 @@ export function createBotLink(deps: BotLinkDeps) {
         const brief = masks() ? redactSecretsInText(call.message) : call.message, doneWhen = call.doneWhen && masks() ? redactSecretsInText(call.doneWhen) : call.doneWhen;
         const masked = brief !== call.message || doneWhen !== call.doneWhen ? ` ${MASKED_TOLD}` : "";
         const { node, duplicate } = coordinator.enqueue(context.address, context.generation, context.parentId, { botId: linked, threadId }, brief, {
-          mode, reply: call.reply === "none" ? "none" : "resume", thread: call.thread === "new" ? "new" : "standing", rework: call.rework, ...(doneWhen ? { doneWhen } : {}) });
+          mode, reply: call.reply === "none" ? "none" : "resume", thread: call.thread === "new" ? "new" : "standing", rework: call.rework, ...(doneWhen ? { doneWhen } : {}), dependsOn: call.dependsOn });
         const returns = mode === "notify" ? "nothing comes back from it" : "its result will resume you";
         if (!duplicate && call.files?.length) deps.files?.crossed(node.id, "sent", { botId: context.sender.id, name: context.sender.name }, call.files);
         const files = call.files?.length && !deps.files ? " Its files were not sent: files do not cross to the other place here, so put what it needs in the message." : "";

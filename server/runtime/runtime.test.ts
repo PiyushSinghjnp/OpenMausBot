@@ -90,6 +90,67 @@ type EnqueueResult = ReturnType<Runtime["enqueue"]>;
 const invariants = (w: World) => expect(checkInvariants(w.store, w.runner.live())).toEqual([]);
 
 describe("Runtime: one tree, one lane", () => {
+  it("restores a dependency graph and dispatches independent work first", async () => {
+    const w = world();
+    const root = w.runtime.begin(beginReq());
+    const prerequisite = ok(w.runtime.enqueue(toBot("source", root.id)));
+    const independent = ok(w.runtime.enqueue(toBot("independent", root.id)));
+    const dependent = ok(w.runtime.enqueue(toBot("dependent", root.id, "Use the shared inputs", { dependsOn: [prerequisite.id] })));
+    const repeated = w.runtime.enqueue(toBot("dependent", root.id, "Use the shared inputs", { dependsOn: [prerequisite.id, prerequisite.id] }));
+    expect(repeated).toMatchObject({ ok: true, duplicate: true, assignment: { id: dependent.id } });
+    expect(w.runtime.enqueue(toBot("other", root.id, "Wrong requester", { dependsOn: [root.id] }))).toMatchObject({ ok: false });
+    w.runtime.end(root.id, { ok: true, text: "Wait for the workers" });
+
+    const restored = world(a => a.id === prerequisite.id ? "hold" : undefined, { queueMs: 5_000 }, w.store);
+    expect(restored.store.get(dependent.id)?.dependsOn).toEqual([prerequisite.id]);
+    restored.runtime.tick();
+    expect(restored.runner.runs.map(({ a }) => a.id).sort()).toEqual([prerequisite.id, independent.id].sort());
+    await flush();
+    restored.clock.advance(6_000);
+    restored.runtime.tick();
+    expect(restored.store.get(dependent.id)?.status).toBe("queued");
+    await restored.runner.release(prerequisite.id, { kind: "completed", text: "Inputs ready" });
+    restored.runtime.tick();
+    expect(restored.runner.runs.find(({ a }) => a.id === dependent.id)?.input.envelope).toContain(prerequisite.id);
+    await flush();
+    restored.runtime.tick();
+    const aggregation = restored.runner.runs.find(({ a }) => a.id === root.id)?.input.settled;
+    expect(aggregation?.map(({ id }) => id).sort()).toEqual([prerequisite.id, independent.id, dependent.id].sort());
+    await flush();
+    invariants(restored);
+  });
+
+  it("blocks only the workers downstream of a cancelled prerequisite", async () => {
+    const w = world(() => "hold");
+    const root = w.runtime.begin(beginReq());
+    const cancelled = ok(w.runtime.enqueue(toBot("cancelled", root.id)));
+    const unaffected = ok(w.runtime.enqueue(toBot("unaffected", root.id)));
+    const direct = ok(w.runtime.enqueue(toBot("direct", root.id, "Direct dependency", { dependsOn: [cancelled.id] })));
+    const downstream = ok(w.runtime.enqueue(toBot("downstream", root.id, "Transitive dependency", { dependsOn: [direct.id] })));
+    w.runtime.cancel(cancelled.id);
+    w.runtime.tick();
+    w.runtime.tick();
+    expect(w.store.get(direct.id)).toMatchObject({ status: "failed", outcome: "dependency_failed", executions: 0 });
+    expect(w.store.get(downstream.id)).toMatchObject({ status: "failed", outcome: "dependency_failed", executions: 0 });
+    expect(w.runner.runs.map(({ a }) => a.id)).toEqual([unaffected.id]);
+    expect(w.store.get(unaffected.id)?.status).toBe("running");
+    await w.runner.release(unaffected.id, { kind: "completed", text: "Unrelated work finished" });
+  });
+
+  it("records revision dispatch once and preserves uncertainty across recovery", () => {
+    const w = world(() => "hold");
+    const root = w.runtime.begin(beginReq());
+    const worker = ok(w.runtime.enqueue(toBot("worker", root.id)));
+    w.runtime.tick();
+    expect(w.runtime.recordRevision(worker.id, "voice-source", "submitted")).toBe(true);
+    expect(w.runtime.recordRevision(worker.id, "another-voice-source", "submitted")).toBe(false);
+    expect(w.runtime.recordRevision(worker.id, "wrong-voice-source", "accepted")).toBe(false);
+    const restored = world(undefined, {}, w.store);
+    expect(restored.store.get(worker.id)?.runningRevision).toMatchObject({ sourceId: "voice-source", state: "uncertain" });
+    expect(restored.runtime.recordRevision(worker.id, "voice-source", "accepted")).toBe(false);
+    expect(restored.runner.runs).toEqual([]);
+  });
+
   it("persists a caller's queued worker controls and resumes only that worker", async () => {
     const w = world();
     const root = w.runtime.begin(beginReq({ voiceRequestId: "canonical-voice-message" }));

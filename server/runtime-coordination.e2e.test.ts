@@ -135,6 +135,36 @@ async function scenario(test: (f: any) => Promise<void>) {
   }
 }
 
+it("holds a managed worker until its canonical prerequisite completes, then aggregates both reports", () => scenario(async (f) => {
+  const job = f.clive.activeTaskId;
+  f.script(f.clive.id,
+    { key: "plan", match: ["DEPENDENCY-JOB"], steps: [
+      { arguments: { bot_ids: [f.mira.id], message: "DEPENDENCY-INPUT: establish the input." },
+        capture: { prerequisite: '"requestId"\\s*:\\s*"([^"]+)"' } },
+      { tool: "start_thread", arguments: { title: "Independent review", message: "DEPENDENCY-REVIEW: check the completed input.",
+        report_back: true, depends_on: ["{{prerequisite}}"] } },
+      { arguments: { bot_ids: [f.mira.id], message: "Invalid prerequisite", depends_on: ["unknown-assignment"] }, expectError: true },
+    ], reply: "The workers have been assigned." },
+    { key: "review", match: ["DEPENDENCY-REVIEW"], reply: "DEPENDENCY-REVIEWED: independent check complete." },
+    { key: "aggregate", match: [SETTLED, "DEPENDENCY-READY", "DEPENDENCY-REVIEWED"], reply: "DEPENDENCY-FINAL: both assignments completed." });
+  f.script(f.mira.id, { key: "input", match: ["DEPENDENCY-INPUT"], readyFile: f.ready("dependency"), gateFile: f.gate("dependency"),
+    reply: "DEPENDENCY-READY: input recorded." });
+  await f.say(f.clive.id, job, "DEPENDENCY-JOB: establish and then review the input.");
+  try {
+    await expect.poll(() => f.children().length, { timeout: 25_000 }).toBe(2);
+    const prerequisite = f.children().find((row: Row) => row.assignee.botId === f.mira.id);
+    const dependent = f.children().find((row: Row) => row.assignee.botId === f.clive.id);
+    expect(dependent).toMatchObject({ dependsOn: [prerequisite.id], status: "queued", executions: 0 });
+    await expect.poll(() => existsSync(f.ready("dependency")), { timeout: 25_000 }).toBe(true);
+    expect(f.turn("review")).toBeUndefined();
+  } finally {
+    f.open("dependency");
+  }
+  await f.final(job, "DEPENDENCY-FINAL", 35_000);
+  expect(f.own(f.turn("review"))).toContain("Prerequisite assignments finished");
+  expect(f.children().every((row: Row) => row.status === "completed" && row.executions === 1)).toBe(true);
+}), 120_000);
+
 it("S1 assigns a teammate under the envelope and resumes the Chief once with the report", () => scenario(async (f) => {
   const request = "S1-JOB: have Mira export the invoices to CSV and own the result.";
   const brief = "S1-BRIEF: export the invoices to CSV and report the row count.";

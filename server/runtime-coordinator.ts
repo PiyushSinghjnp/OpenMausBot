@@ -4,7 +4,7 @@ import type { BeginTurnRequest, Coordinator, CoordinatorHost, CoordinatorOptions
 import type { WorkOrigin } from "./peer-provenance.ts";
 import { composeEnvelope, composeQuestion, composeReport, composeResume, composeRootTurn, continuationLine, envelopeNote } from "./runtime/envelope.ts";
 import { handoffLimits } from "./runtime/handoff-limits.ts";
-import { Runtime } from "./runtime/runtime.ts";
+import { Runtime, sameDependencies } from "./runtime/runtime.ts";
 import { importLegacyDelegations, importLegacyHandoffs, type LegacyThreadResolver } from "./runtime/import-legacy.ts";
 import { openRuntimeStore, type RuntimeStore } from "./runtime/store.ts";
 import { personOnly, requesterDecides, withDefault } from "./runtime/questions.ts";
@@ -122,6 +122,8 @@ export function view(a: Assignment, parent?: Assignment): HandoffView {
   if (a.continuation !== undefined) node.continuation = { ...a.continuation };
   if (a.goalRunId !== undefined) node.goalRunId = a.goalRunId;
   if (a.voiceRequestId !== undefined) node.voiceRequestId = a.voiceRequestId;
+  if (a.dependsOn?.length) node.dependsOn = a.dependsOn;
+  if (a.runningRevision) node.runningRevision = a.runningRevision;
   if (a.status === "queued" && a.pausedByCaller) node.pausedByCaller = true;
   if (a.parentId !== undefined) node.parentId = a.parentId;
   if (groupId !== undefined) node.groupId = groupId;
@@ -315,7 +317,9 @@ export class RuntimeCoordinator implements Coordinator {
     if (!answersSender(parent, mode, target) && reply === "resume" && (own ? lineage.slice(0, -1) : lineage).some(n => ancestorOf(address(n), target))) throw new Error(ANCESTOR);
     if (this.stoppedFor(root, target.botId)) throw new Error(STOPPED_AGAIN);
     const siblings = this.store.children(parent.id);
+    const dependsOn = [...new Set(options.dependsOn)];
     const existing = siblings.findLast(c => c.assignee.botId === target.botId && c.assignee.destination.groupId === target.groupId && c.brief === brief && c.mode === mode
+      && sameDependencies(c.dependsOn, dependsOn)
       && (!own || c.assignee.destination.threadId === target.threadId));
     if (existing && !(rework && isTerminal(existing))) return { node: view(existing, parent), duplicate: true };
     const limited = this.handoffLimit?.refusal(target.botId, () => this.live().filter(a => a.parentId !== undefined).length, parent.origin.kind === "person" ? "user" : "outside");
@@ -336,6 +340,7 @@ export class RuntimeCoordinator implements Coordinator {
       assignee, mode, reply, brief: text, rework,
       ...(own ? { ownThread: true } : {}),
       ...(options.doneWhen ? { doneWhen: options.doneWhen } : {}),
+      ...(dependsOn.length ? { dependsOn } : {}),
       levels: root.voiceRequestId ? { own: "ask" } : { own: level.level, ...(level.chief !== undefined ? { chief: level.chief } : {}) },
       ...(level.driverKind !== undefined ? { driverKind: level.driverKind } : {}),
       ...(target.groupId && requestBatchKey ? { batchKey: requestBatchKey } : {}),
@@ -523,7 +528,7 @@ export class RuntimeCoordinator implements Coordinator {
     const work = this.subtree(n).filter(a => !isTerminal(a));
     const outer = this.stoppingHandoff;
     this.stoppingHandoff = true;
-    try { this.stopFor(STOPPED_BY_USER, () => this.runtime.cancel(id, STOPPED_BY_USER, "stopped")); } finally { this.stoppingHandoff = outer; }
+    try { this.stopFor(STOPPED_BY_USER, () => this.runtime.cancel(id, STOPPED_BY_USER, "stopped", true)); } finally { this.stoppingHandoff = outer; }
     if (root) this.rememberStop(root, work, true);
     return "stopped";
   }
@@ -536,6 +541,11 @@ export class RuntimeCoordinator implements Coordinator {
   reviseQueuedHandoff(id: string, text: string): boolean {
     this.ready();
     return this.runtime.controlQueued(id, { revision: text });
+  }
+
+  recordHandoffRevision(id: string, sourceId: string, state: NonNullable<Assignment["runningRevision"]>["state"]): boolean {
+    this.ready();
+    return this.runtime.recordRevision(id, sourceId, state);
   }
 
   /** Runs a stop with its cause. A teammate's turn it ends stops that teammate's thread as well (the host's abort handler
@@ -564,8 +574,11 @@ export class RuntimeCoordinator implements Coordinator {
   /** Work for `root`'s request was stopped for `botId`, and this request is not one the person made after that stop. */
   private stoppedFor(root: Assignment, botId: string): boolean {
     const request = requestKey(root);
-    return this.stops.some(stop => stop.bots.has(botId) && this.now() - stop.at <= STOP_MEMORY_MS
-      && (stop.rootId !== undefined ? stop.rootId === root.id : request !== "" && stop.request === request && root.createdAt <= stop.at));
+    const now = this.now();
+    return this.stops.some(stop => stop.bots.has(botId) && now - stop.at <= STOP_MEMORY_MS
+      && (stop.rootId !== undefined ? stop.rootId === root.id : request !== "" && stop.request === request && root.createdAt <= stop.at)) ||
+      this.store.all({ rootId: root.id, openSince: now - STOP_MEMORY_MS }).some(row =>
+        row.cancelledByCaller && row.assignee.botId === botId && row.status === "cancelled");
   }
 
   activeDirect(threadId: string, besidesQuestions?: boolean): boolean {
@@ -772,13 +785,13 @@ export class RuntimeCoordinator implements Coordinator {
    * still to be answered in this one's conversation could only go on after it: neither is joined. */
   private answeredElsewhere(a: Assignment): Assignment | undefined {
     const share = this.host.shareAnswer;
-    if (!share || !a.parentId || a.mode === "notify" || a.rework || a.assignee.destination.groupId !== undefined) return undefined;
+    if (!share || !a.parentId || a.mode === "notify" || a.rework || a.dependsOn?.length || a.assignee.destination.groupId !== undefined) return undefined;
     const mine = this.project(a);
     // In the order they were asked, each still open when this one was asked.
     const rows = this.store.all({ openSince: a.createdAt });
     const at = rows.findIndex(o => o.id === a.id);
     return rows.slice(0, Math.max(at, 0))
-      .filter(o => o.parentId !== undefined && o.parentId !== a.parentId && !o.rework && o.mode === a.mode
+      .filter(o => o.parentId !== undefined && o.parentId !== a.parentId && !o.rework && !o.dependsOn?.length && o.mode === a.mode
         && o.level === a.level && o.doneWhen === a.doneWhen
         && o.assignee.botId === a.assignee.botId && o.assignee.destination.groupId === undefined
         && (o.status === "completed" || (!isTerminal(o) && o.assignee.destination.threadId !== a.assignee.destination.threadId))

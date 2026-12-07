@@ -1,5 +1,17 @@
 # Gemini 4 Live audit results
 
+## Engine-independent managed workflows
+
+| Verification | Result |
+| --- | --- |
+| Durable prerequisites | The coordinator retained dependency edges over a runtime reopen, dispatched unrelated work in parallel, held downstream work through the prerequisite, and delivered all three outcomes to the requester. A cancelled prerequisite blocked its dependent chain while an unrelated worker continued. |
+| Normal application tool path | The isolated server accepted a prerequisite ID issued by `coordinate_bots` into a subsequent managed `start_thread`. It refused a foreign ID, withheld the dependent until the actual predecessor finished, and aggregated both reports. |
+| Running revision and stop recovery | The runtime retained submitted revision IDs, recovered uncertain acknowledgment without replay and kept explicit caller cancellations separate from engine-initiated stops. |
+| Regression qualification | The worker, call and OpenCode-focused run passed 526 tests with four skips. A separate runtime coordination, external runtime, Gemini and tool-catalog run passed 85 tests. After the authoritative-outcome fix, all 171 call-controller tests and all nine end-to-end Gemini fixtures passed. Type checking, lint and the packaged server build passed. |
+| Windows desktop with real Gemini | Opened the existing call control in a separate instance of the Windows app. The provider socket set up `models/gemini-4-live` and returned playable audio. The call accurately identified Claude Sonnet 5.5 as the selected compute model. A multi-sentence Claude attempt split across speech turns and produced no completed worker plan during the check. |
+| Windows desktop with real OpenCode | The single-utterance request reached OpenCode with the selected DeepSeek V4 Pro model. That provider rejected the credential before any worker tools ran. The attempted run exposed a generic completion announcement despite the recorded provider failure. The controller now reconciles status from the owned coordinator root, defers while workers are outstanding, and emits one failure update when the coordinator settles. |
+| Windows desktop with real Gemini and Codex | PASS. A spoken request created two worker threads with the registered Codex model `gpt-6.2-sol`. The second assignment stored the first assignment's ID and started 71 ms after the first finished. Both returned 42. The original requester resumed with both reports and posted the aggregate. Gemini spoke each worker update and one final coordinator completion. Another call correctly reported that its separate workflow was still waiting on a worker. |
+
 ## Individual live worker control
 
 | Coverage | Expected behavior and evidence | Result |

@@ -3,7 +3,7 @@
 ## Remaining after the incremental upgrade
 
 - Exact effect receipts for arbitrary installed tools, Calendar edits, external automation brokers and engine-owned files without signed read-back. Native Email SMTP acceptance is separate from final delivery to a recipient.
-- Control of provider-private child sessions, suspension of already-running engines, and durable cross-provider dependency plans with explicit aggregation and conflict adjudication. OpenMausBot-managed voice workers have scoped status, selective cancellation, queued dispatch controls and engine-dependent revision.
+- Control of provider-private child sessions, suspension of already-running engines, and automated conflict adjudication. Managed work has durable prerequisite ordering, an existing requester-driven aggregation path, scoped status, selective cancellation and adapter-dependent revision.
 - Physical-microphone acoustic testing, Tailscale/iPhone network transitions, joined remote device notification outcomes and real connected-account workflows.
 - Acoustic validation of provider timing and narrative quality. The branch exercises replay, duration, checkpoint and renewal with simulated audio. [Incremental report](NEXT_IMPLEMENTATION_REPORT.md)
 
@@ -12,7 +12,7 @@
 | Gap | Consequence | Requirements |
 | --- | --- | --- |
 | Voice-addressable parallel workers | The existing OpenMausBot coordinator owns durable worker IDs, status, scoped controls and worker results. An earlier OpenCode run used private child sessions. | Real-provider qualification of the managed workflow and an explicit bridge for any provider-private work that needs app controls. |
-| Durable project planning and partial repair | The call passes an intent to the compute agent. It cannot expose an authoritative, machine-readable dependency plan and replan independently after conditions change. | Persist milestones, dependency edges, verified effects, revisions, decision requests and an idempotent execution ledger. |
+| Durable project planning and partial repair | The coordinator records and enforces prerequisites, records revision outcomes and returns worker results through the original requester. Existing rework policies apply to explicit retries. | Add automatic plan repair and cross-job milestone scheduling if those workflows are needed. |
 | Voice-targeted task controls | Chat can expose ongoing work and cancellation. Voice status is bounded to the current logical call and thread rather than a universal task control plane. | Scoped status/revise/stop/resume by canonical execution ID, ambiguity handling, approvals and asynchronous confirmation. |
 | Independent hosted availability for this installed setup | Local work cannot continue with the Windows host off. | An explicitly configured independent compute host, scoped desktop lending and authenticated device routing. |
 

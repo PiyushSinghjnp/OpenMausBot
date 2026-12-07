@@ -3832,6 +3832,7 @@ const questionRouting = createQuestionRouting({ store, handedInUnproven, active:
   keptPrivate: (node, requester) => keptPrivate({ child: teamHost.privateTo(node.threadId), parent: teamHost.privateTo(requester.threadId) }),
   steer: async (threadId, text) => canSteerThread(threadId) && (await steerThread(threadId, text)) !== "refused", mayReach: outsideLineage.mayReach });
 let reportLiveWorker: ((node: HandoffView) => void) | undefined;
+let reportLiveRuntimeChange: ((threadId: string) => void) | undefined;
 const remoteTeammates = new RemoteTeammates(); const remoteHandoff = createRemoteHandoff({ teammates: remoteTeammates, coordinator: () => coordinator, localBots: () => store.bots, botName: (id) => store.bot(id)?.name, outside: (threadId) => (outsideLineage.outsideDrivenThread(threadId) || outsideLineage.cloudGuestDriven(threadId) ? OUTSIDE_STAYS_HERE : undefined), file: join(DATA_DIR, "remote-teammate-work.json"), log: (line) => console.error(line) }); const handoffFiles = createHandoffFiles({ dataDir: DATA_DIR, attachmentsDir: ATTACHMENTS_DIR, botName: (id) => store.bot(id)?.name, node: (id) => coordinator.node(id), children: (id) => coordinator.children(id), discard: deleteAttachment, threadsReferencing, changes: (listener) => store.onChange(listener), log: (line) => console.error(line),
   worksInOwnFolder: (botId, threadId) => turnsRunInOwnFolder(botId, threadId, store.taskByThread(botId, threadId)?.cwd, store.bot(botId)?.cwd, Boolean(store.groupByThread(threadId))), vmHome: (botId) => localVmMode(cfg) === "per-bot" ? perBotLocalVmTarget(botId).workspaceDir : null, withheld: (child, parent) => Boolean(roomHandoffProblem(child, parent)) || keptPrivate({ child: teamHost.privateTo(child.threadId), parent: teamHost.privateTo(parent.threadId) }) });
 const validateModelProposal = (selection: ModelSelection, current?: BotRecord): string | null => {
@@ -3872,6 +3873,7 @@ const handedLines: HandedLineDeps | undefined = CLOUD_TEAM ? undefined : { store
       }
       for (const threadId of directThreadIds) {
         settleTrackedRequest(threadId);
+        reportLiveRuntimeChange?.(threadId);
         const bot = store.botByThread(threadId);
         if (bot) botFrames.send(bot, threadId);
       }
@@ -8253,7 +8255,7 @@ async function beginTurn(
         { id: "coordination", label: "Team and who is speaking", text: PROVENANCE_PROMPT + (coordinationPrompt && !apiFenced ? ` ${coordinationPrompt}` : "") }, teamRosterPart(coordinationPrompt && !apiFenced ? teamPrompt.roster : ""),
         { id: "assignment", label: "Teammate task", text: coordinationNode?.parentId ? `\n${[coordinationSystemInstructions(), roomJobs.laneBulletin(coordinationNode)].filter(Boolean).join("\n")}` : "" },
         { id: "live-workers", label: "Voice worker control", text: voiceWrite && integrations.agents
-          ? "For independent workers requested on this call, use the OpenMausBot coordination tools. Use coordinate_bots for configured teammates and start_thread with report_back true for independent jobs on your own model. Report the real assignment receipts. Use these tracked assignments instead of private engine subagents. Follow existing tool restrictions if an assignment is refused." : "" },
+          ? "Use coordinate_bots for requested OpenMausBot workers on configured teammates, or start_thread with report_back true for workers on your own bot. Use depends_on with real assignment receipts for work that must wait. Use these managed assignments for workers the caller needs to control. Follow existing tool restrictions if an assignment is refused." : "" },
         { id: "outstanding", label: "Outstanding teammate work", text: teammatePrompts.outstanding(threadId) },
         { id: "teammate-questions", label: "Teammates' questions to the person", text: teammatePrompts.questions(liveBot ?? bot, threadId) },
         { id: "credential", label: "Credentials", text: credentialPrompt }, { id: "just-do-it", label: "Full access", text: approvalModeForTurn(bot, commsDepth > 0, threadId) === "full" && !isUnattended(bot.id, threadId) && coordinationNode?.origin?.kind !== "outside" ? JUST_DO_IT_PROMPT : "" },
@@ -12383,7 +12385,7 @@ function liveWorkerSteering(node: HandoffView) {
   if (node.groupId || node.status !== "running" || !generation || directCoordinationSettlers.get(generation)?.nodeId !== node.id ||
       store.taskByThread(node.botId, node.threadId)?.activity === "waiting-on-you" || openPersonCard(node.threadId)) return;
   const adapter = runningTurnEngines.get(node.threadId)?.adapter;
-  return adapter?.capabilities.queueing && adapter.steer ? { generation, adapter } : undefined;
+  return adapter?.steer ? { generation, adapter } : undefined;
 }
 const liveCalls = new LiveCallController({
   store,
@@ -12420,20 +12422,35 @@ const liveCalls = new LiveCallController({
   recentVoiceHistory: liveHistoryFor,
   narrationCheckpoints: createLiveNarrationCheckpoints(DATA_DIR),
   verifiedEffects: liveExecution.read,
+  runtimeOutcome: ({ auth, botId, threadId, requestId }) => {
+    if (!liveSignedIn(auth) || !visibleTo(viewerFor(auth)).thread(threadId) || !ownLiveRequest(auth, threadId, requestId)) return;
+    const node = coordinator.inThread(threadId).findLast(row => !row.parentId && row.botId === botId && row.voiceRequestId === requestId);
+    if (!node) return;
+    if (node.status === "completed" || node.status === "failed" || node.status === "cancelled") return node.status;
+    return "running";
+  },
   scopedTasks: ({ auth, botId, threadId, taskId, workerId, workerRef }) => {
     if (!liveSignedIn(auth) || !store.taskByThread(botId, threadId) || !visibleTo(viewerFor(auth)).thread(threadId)) return;
     const actor = auth.kind === "session" ? actorKey(auth) : undefined;
     const { messages: lines } = store.messagesTail(threadId, 220);
     const requests = lines.filter((line) => line.role === "user" && line.sender?.id === actor && (!taskId || taskId === line.id) &&
       line.via === "call" && line.replyToId && line.sendId === `voice-${line.callId}-${line.replyToId}`).slice(-6);
+    const roots = new Map(coordinator.inThread(threadId).filter((row) => row.botId === botId && !row.parentId && row.voiceRequestId)
+      .map((row) => [row.voiceRequestId, row]));
     const tasks = requests.map((line) => {
       const terminal = lines.findLast((other) => other.requestMessageId === line.id && other.turnSucceeded !== undefined && !other.from);
       const running = directRequestOwners.get(threadId)?.messageId === line.id;
-      const status = line.requestCancelled ? "cancelled" : terminal ? terminal.turnSucceeded ? "agent turn completed" : "agent turn failed"
-        : running ? (store.taskByThread(botId, threadId)?.activity === "waiting-on-you" ? "waiting for a response in chat" : "running") : "outcome uncertain";
+      const runtime = roots.get(line.id);
+      const waiting = store.taskByThread(botId, threadId)?.activity === "waiting-on-you";
+      const status = line.requestCancelled || runtime?.status === "cancelled" ? "cancelled"
+        : runtime?.status === "completed" ? "coordination completed"
+          : runtime?.status === "failed" ? "failed"
+            : runtime || running ? waiting ? "waiting for a response in chat" : runtime?.status === "waiting" ? "waiting on workers" : "running"
+              : terminal ? terminal.turnSucceeded ? "agent turn completed" : "agent turn failed" : "outcome uncertain";
       return { taskId: line.id, status, effects: taskId ? liveExecution.read({ user: actor ?? "local-owner", botId, threadId, requestId: line.id }) : undefined };
     });
     const scoped = liveWorkers(auth, botId, threadId).filter((worker) => !taskId || worker.taskId === taskId);
+    const visibleWorkers = new Map(scoped.map(({ workerId, node }) => [workerId, node]));
     const exact = workerId ?? (workerRef ? resolveLiveWorker(workerRef, scoped)?.workerId : undefined);
     const candidates = exact || workerRef ? scoped.filter((worker) => worker.workerId === exact) : scoped;
     const active = candidates.filter(({ node }) => !["completed", "failed", "cancelled"].includes(node.status));
@@ -12443,7 +12460,11 @@ const liveCalls = new LiveCallController({
       return {
         workerId, taskId, ordinal, name, title, parentWorkerId: node.parentId === node.rootId ? undefined : node.parentId,
         status: node.pausedByCaller ? "paused before dispatch" : node.status,
+        ...(node.dependsOn?.length ? { prerequisites: node.dependsOn.filter(id => visibleWorkers.has(id)).map(id => ({
+          workerId: id, status: visibleWorkers.get(id)?.status,
+        })), waitingForPrerequisites: node.status === "queued" && node.dependsOn.some(id => coordinator.node(id)?.status !== "completed") } : {}),
         outcome: node.outcome,
+        ...(node.runningRevision ? { lastRevision: node.runningRevision.state === "submitted" && node.status !== "running" ? "uncertain" : node.runningRevision.state } : {}),
         lastProgressAt: node.lastProgressAt, models: liveVoiceModelsFor(node.botId, node.threadId),
         controls: { cancel: !["completed", "failed", "cancelled"].includes(node.status), pause: unstarted && !node.pausedByCaller,
           resume: Boolean(node.pausedByCaller), revise: unstarted || Boolean(liveWorkerSteering(node)) },
@@ -12452,10 +12473,14 @@ const liveCalls = new LiveCallController({
         } : {}),
       };
     });
-    return { tasks, workers, additionalActiveWorkers: Math.max(0, active.length - 20),
+    const workerCounts = candidates.reduce<Partial<Record<HandoffView["status"], number>>>((counts, { node }) => {
+      counts[node.status] = (counts[node.status] ?? 0) + 1;
+      return counts;
+    }, {});
+    return { tasks, workers, workerCounts, additionalActiveWorkers: Math.max(0, active.length - 20),
       ...(workerRef && !exact ? { workerLookup: "No unique match. Ask for the worker number or ID." } : {}) };
   },
-  controlVoiceWorker: async ({ auth, botId, threadId, taskId, workerId, action, text }) => {
+  controlVoiceWorker: async ({ auth, botId, threadId, taskId, workerId, action, text, sourceId }) => {
     const workers = liveWorkers(auth, botId, threadId);
     const worker = resolveLiveWorker(text, workers, workerId, action);
     if (!worker || (taskId && taskId !== worker.taskId)) {
@@ -12484,10 +12509,13 @@ const liveCalls = new LiveCallController({
     if (coordinator.reviseQueuedHandoff(node.id, text)) return "The caller's revised instructions were saved for this worker's first turn.";
     const steering = liveWorkerSteering(node);
     if (!steering) return "This worker cannot accept a revision in its current engine or state.";
+    if (!coordinator.recordHandoffRevision(node.id, sourceId, "submitted")) return "No new revision was submitted. Check the worker's last revision.";
     const result = await steering.adapter.steer!(node.threadId, personPrompt(node.threadId, messageSender(auth), text)).catch(() => "indeterminate" as const);
     if (directTurnGenerationByThread.get(node.threadId) !== steering.generation || result === "indeterminate") {
+      coordinator.recordHandoffRevision(node.id, sourceId, "uncertain");
       return "Revision outcome is uncertain. Check the worker before retrying.";
     }
+    coordinator.recordHandoffRevision(node.id, sourceId, result === "steered" ? "accepted" : "refused");
     return result === "steered" ? "The worker's engine accepted the revised instructions." : "The worker did not accept the revision.";
   },
   cancelVoiceTask: async ({ auth, botId, threadId, taskId, queued }) => {
@@ -12579,6 +12607,7 @@ const liveCalls = new LiveCallController({
   log: (line) => console.log(line),
 });
 sessions.onSessionRevoked((sessionId) => liveCalls.sessionRevoked(sessionId)); sessions.onSessionRevoked((sessionId) => { phonePush.forget(`session:${sessionId}`); phoneActivity.forget(`session:${sessionId}`); }); ROUTES.push(createPhonePushRoutes({ push: phonePush, live: (auth) => auth.kind === "loopback" || sessions.isLive(auth.session.id) }), createPhoneActivityRoutes({ push: phonePush, activity: phoneActivity, live: (auth) => auth.kind === "loopback" || sessions.isLive(auth.session.id) }), createPhonePresenceRoutes({ live: (auth) => auth.kind === "loopback" || sessions.isLive(auth.session.id), away: (key, away) => { for (const client of sseClients) if (client.pushKey === key) client.away = away; } }));
+reportLiveRuntimeChange = (threadId) => liveCalls.runtimeChanged(threadId);
 reportLiveWorker = (node) => {
   const root = coordinator.node(node.rootId);
   if (!root?.voiceRequestId) return;
@@ -12587,6 +12616,7 @@ reportLiveWorker = (node) => {
     if (!worker) return;
     const identity = JSON.stringify({ ordinal: worker.ordinal, title: worker.title ?? worker.name, workerId: worker.workerId });
     if (node.status === "completed") return `Worker ${identity} finished its agent turn.`;
+    if (node.outcome === "dependency_failed") return `Worker ${identity} could not run because a prerequisite failed or was cancelled.`;
     if (node.status === "failed") return `Worker ${identity} failed its assigned turn.`;
     if (node.status === "cancelled") return `Worker ${identity} was cancelled.`;
   });
@@ -13755,6 +13785,7 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         });
       }
       const EXTERNAL = internalCapability.generation === EXTERNAL_RUNTIME_GENERATION;
+      const assignmentDependencies = z.array(z.string().trim().regex(/^[\w-]{4,64}$/)).optional();
       const linkSourceProblem = (botId: string, threadId: string) => { const source = store.groupByThread(threadId); return source && (source.dm || !source.memberIds.includes(botId)) ? "Coordination needs a room you are a member of, or your own conversation." : roomHandoffProblem({ groupId: source?.id, threadId, botId }); }; const coordinateHere = async (call: CoordinateBotsCall): Promise<{ status: number; body: Record<string, unknown> }> => {
         const refuse = (status: number, error: string, more: Record<string, unknown> = {}) => ({ status, body: { error, ...more } });
         const source = store.groupByThread(internalCapability.threadId);
@@ -13765,6 +13796,7 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         const problem = roomHandoffProblem(address);
         if (problem) return refuse(403, problem);
         if (call.consult && call.reply === "none") return refuse(400, "consult asks a question whose answer comes back to you; leave reply out");
+        if (call.dependsOn?.length && (call.answers || call.post || call.reply === "none")) return refuse(400, "Prerequisites apply to new assignments that report back.");
         const groupId = call.groupId ?? source?.id;
         const destination = groupId ? store.group(groupId) : undefined;
         if (groupId && !destination) return refuse(404, "No such room; use list_room_targets.");
@@ -13845,6 +13877,7 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
             const { node, duplicate } = coordinator.enqueue(address, generation, internalCapability.roomHandoffId, routed, call.message, {
               mode, reply, thread: lane || fresh || steersOwn || postsOwn ? "new" : "standing", rework: call.rework, ...(lane ? {} : { requestBatchKey }), ...(fanOut ? { fanOut } : {}), ...(call.ownThread || steersOwn || postsOwn ? { ownThread: true } : {}),
               ...(call.doneWhen ? { doneWhen: call.doneWhen } : {}),
+              dependsOn: call.dependsOn,
             });
             usageTrace.link(node.id, node.parentId, { threadId: internalCapability.threadId, turnId: liveTurnByThread.get(internalCapability.threadId) ?? "" }); if (!duplicate) { actingPeople.handOn(internalCapability, node, lends, CLOUD_HOME ? undefined : OWN_SERVER_LENDER, bridged); if (!lends && !room && !lane) handedInUnproven(routed.threadId); }
             if (!duplicate && call.files?.length) handoffFiles.sent(node.id, { botId: internalSender.id, name: internalSender.name }, call.files);
@@ -13959,12 +13992,12 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           reply: z.enum(["resume", "none"]).default("resume"),
           consult: z.boolean().default(false),
           inMyFolder: z.boolean().optional(),
-          done_when: z.string().trim().max(1000).optional(), answers: z.string().trim().min(1).max(128).optional(), files: handoffFilesSchema,
+          done_when: z.string().trim().max(1000).optional(), depends_on: assignmentDependencies, answers: z.string().trim().min(1).max(128).optional(), files: handoffFilesSchema,
         }).safeParse(await readInternalBody());
         if (!parsed.success) return json(res, 400, { error: coordinateTooLong(parsed.error.issues) ?? `Provide 1-4 distinct botIds and a message of 1-${coordinateMessageMax} characters; thread is standing, new or the id of a thread you opened on that teammate, title one line of at most 80 characters, reply is resume or none, consult is a boolean, done_when at most 1000 characters, files at most 5 paths.` });
-        const { groupId, botIds, message, reason, rework, thread, title, reply, consult, inMyFolder, done_when: doneWhen, answers, files: paths } = parsed.data;
+        const { groupId, botIds, message, reason, rework, thread, title, reply, consult, inMyFolder, done_when: doneWhen, depends_on: dependsOn, answers, files: paths } = parsed.data;
         const callRun = activeRoutineRunForThread(internalCapability.threadId) ?? undefined, result = await handoffFiles.coordinate({ paths, answers, senderId: internalSender.id, recipients: botIds.length, saveOne: async (path) => saveTurnFile(internalCapability, internalSender.id, await attachmentVmForTurn(internalCapability), path, undefined, true),
-          send: (files) => coordinateBots({ groupId, botIds, message, reason: reason || undefined, rework, thread, title: title || undefined, reply, consult, inMyFolder, doneWhen: doneWhen || undefined, ...(answers ? { answers } : {}), ...(files ? { files } : {}), ...(thread === "new" ? { oneShot: true as const } : {}) }) }); refusedHandoffs.settled(internalCapability.threadId, internalSender, botIds, result.status, callRun);
+          send: (files) => coordinateBots({ groupId, botIds, message, reason: reason || undefined, rework, thread, title: title || undefined, reply, consult, inMyFolder, doneWhen: doneWhen || undefined, dependsOn, ...(answers ? { answers } : {}), ...(files ? { files } : {}), ...(thread === "new" ? { oneShot: true as const } : {}) }) }); refusedHandoffs.settled(internalCapability.threadId, internalSender, botIds, result.status, callRun);
         return json(res, result.status, result.body);
       } if (method === "POST" && path === "/api/internal/post-to-thread") { const fromRun = personDriven(directRequestOwners.get(internalCapability.threadId)) ? null : activeRoutineRunForThread(internalCapability.threadId), posted = await postToThread(await readInternalBody(), { senderId: internalSender.id, fromThreadId: internalCapability.threadId, store, coordinateBots, kept: (botId, threadId) => keepHandedThread(store, botId, threadId), waitsOn: (threadId) => threadWaitsOn(coordinator, internalCapability.roomHandoffId ?? internalCapability.generation, threadId) }); if (posted.status === 200) automationReports.postedElsewhere(fromRun); return json(res, posted.status, posted.body); }
       if (method === "GET" && path === "/api/internal/room-targets") {
@@ -14124,6 +14157,8 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       if (method === "POST" && path === "/api/internal/threads") {
         const body = await readInternalBody();
         const from = internalSender;
+        const dependencies = assignmentDependencies.safeParse(body.depends_on);
+        if (!dependencies.success) return json(res, 400, { error: "depends_on must contain canonical assignment IDs." });
         const fromThreadId = internalCapability.threadId;
         const owner = connectorThread(from.id, fromThreadId);
         if (!owner) return json(res, 403, { error: "source conversation does not belong to sender" }); if (outsideWorkStaysHere(fromThreadId)) return json(res, 403, { error: "This work came in from outside, so it can't open a new thread. Finish it here." });
@@ -14136,6 +14171,7 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           return json(res, 429, { error: `You have already opened ${MAX_THREADS_OPENED_PER_TURN} threads this turn, which is the limit. Do not retry — finish your turn and tell the person which threads you still wanted to open, so they can open them or ask you again.` });
         }
         const toBotId = typeof body.toBotId === "string" && body.toBotId.trim() ? body.toBotId.trim() : from.id;
+        if (dependencies.data?.length && (body.reportBack !== true || toBotId !== from.id)) return json(res, 400, { error: "Prerequisites require a managed thread on this bot with report_back true." });
         const target = store.bot(toBotId);
         if (!target) return json(res, 404, { error: "no such bot" });
         const folder = typeof body.folder === "string" ? body.folder.trim() : "";
@@ -14155,7 +14191,7 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         if (target.id === from.id) { const selfRefused = selfThreadRefusal({ handoff: Boolean(internalCapability.roomHandoffId), requestLine: store.activePath(fromThreadId).findLast((line) => line.role === "user" && line.kind === "text") }); if (selfRefused) return json(res, 409, { error: selfRefused });
           const inherited = ownThreads.inherited(from.id, fromThreadId, picked?.ok ? picked.selection : undefined);
           if (body.reportBack === true) { if (owner.group) return json(res, 400, { error: "report_back works only from your own conversation, not a room. Leave it out; the thread's result then stays in that thread." }); const tooLong = reportBackTooLong(message); if (tooLong) return json(res, 400, { error: tooLong });
-            const result = await coordinateBots({ botIds: [from.id], message, rework: false, thread: "new", reply: "resume", consult: false, title, projectId, ownThread: inherited }), receipt = (result.body.receipts as PeerDeliveryReceipt[] | undefined)?.[0];
+            const result = await coordinateBots({ botIds: [from.id], message, rework: false, thread: "new", reply: "resume", consult: false, title, projectId, ownThread: inherited, dependsOn: dependencies.data }), receipt = (result.body.receipts as PeerDeliveryReceipt[] | undefined)?.[0];
             return json(res, result.status === 200 ? 201 : result.status, { ...result.body, self: true, reportBack: true, title, botId: from.id, botName: from.name, threadId: receipt?.threadId, requestId: receipt?.requestId }); }
           const task = store.createTask(from.id, title, false, projectId, { botId: from.id, name: from.name, at: Date.now() }, inherited.approvalMode, inherited.modelSelection, undefined,
             (created) => threadStarters.set(created.threadId, (CLOUD_TEAM ? teamConnections.handOnFor(internalCapability.threadId, internalCapability.generation) : null) ?? openerFrom(fromThreadId)));

@@ -771,6 +771,32 @@ describe("LiveCallController lifecycle", () => {
       await t.controller.shutdown();
     });
 
+    it("keeps the native task open through an idle chat and reports the coordinator's failure once", async () => {
+      let state: "running" | "failed" = "running";
+      const t = gemini({ runtimeOutcome: () => state, recordVoice: ({ segmentId }) => `row-${segmentId}` });
+      t.settings.endpoint = { ...GEMINI, model: "gemini-4-live" };
+      await t.controller.start({ auth: owner, ...BOT, client: "web", nativeGemini: true });
+      try {
+        const relay = t.relay();
+        relay.receive([{ type: "connected" }, { type: "heard", segmentId: "task", text: "Have the workers check it.", startMs: 0, endMs: 1 },
+          { type: "delegate", id: "voice-tool-0", segmentId: "task", atMs: 2 }]);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(t.deps.send).toHaveBeenCalledOnce();
+        t.setActivity("working");
+        await vi.advanceTimersByTimeAsync(0);
+        t.setActivity("idle");
+        t.patch({ id: "interim-turn", requestMessageId: "m1", text: "I assigned the work.", turnTerminal: true, turnSucceeded: true });
+        await vi.advanceTimersByTimeAsync(0);
+        const commentary = async () => (await relay.poll(0)).commands.filter(command => command.type === "append" && command.kind === "commentary");
+        expect(await commentary()).toEqual([]);
+        state = "failed";
+        t.controller.runtimeChanged(BOT.threadId);
+        t.controller.runtimeChanged(BOT.threadId);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(await commentary()).toEqual([expect.objectContaining({ content: expect.stringContaining("did not complete") })]);
+      } finally { await t.controller.shutdown(); }
+    });
+
     it("N10 permits repeated authorized renewal and canonical narration beyond two logical hours", async () => {
       let finishIssuance!: (session: LiveGeminiSession) => void;
       const issuance = new Promise<LiveGeminiSession>((resolve) => { finishIssuance = resolve; });

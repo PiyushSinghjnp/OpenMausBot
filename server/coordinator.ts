@@ -20,6 +20,7 @@ export type CoordinateBotsCall = {
   consult: boolean;
   inMyFolder?: boolean;
   doneWhen?: string;
+  dependsOn?: readonly string[];
   title?: string;
   projectId?: string;
   /** The assignment whose question the message answers, instead of new work. */
@@ -80,6 +81,8 @@ export interface HandoffView {
   goalRunId?: string;
   voiceRequestId?: string;
   pausedByCaller?: boolean;
+  dependsOn?: readonly string[];
+  runningRevision?: Assignment["runningRevision"];
 }
 
 export interface BeginTurnRequest {
@@ -126,6 +129,7 @@ export interface HandoffOptions {
   /** One call handing the same work to several teammates: it counts once against the request budget. */
   fanOut?: string;
   doneWhen?: string;
+  dependsOn?: readonly string[];
   /** The target is a new thread of the requester's own bot (start_thread with report_back). */
   ownThread?: boolean;
 }
@@ -250,6 +254,7 @@ export interface Coordinator {
   stopHandoff(id: string): "stopped" | "ended" | undefined;
   pauseHandoff(id: string, paused: boolean): boolean;
   reviseQueuedHandoff(id: string, text: string): boolean;
+  recordHandoffRevision(id: string, sourceId: string, state: NonNullable<Assignment["runningRevision"]>["state"]): boolean;
   /** The next start goes on with this thread's turn, so a shutdown's "cut" line would be false. */
   continuesAfterRestart(threadId: string): boolean;
   note(id: string): string | undefined;
