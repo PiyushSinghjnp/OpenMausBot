@@ -1,0 +1,497 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { LIVE_NARRATION_CHECKPOINT_TOOL, LIVE_NARRATION_CONTEXT, LIVE_NARRATION_INTENT_TOOL } from "../../shared/live-call.ts";
+import type { LiveCallState, LiveGeminiTransport, WireMessage } from "../../shared/wire.ts";
+import { FishCall } from "../../src/lib/live-call-fish.ts";
+import type { GeminiAudio } from "../../src/lib/live-call-gemini-audio.ts";
+import { geminiSessionStarter, type GeminiSocket } from "../../src/lib/live-call-gemini.ts";
+import { removeTempDir } from "../../server/testing/cleanup.ts";
+import { launchVerificationServer, runControlOmb, type VerificationServer } from "../control-omb.ts";
+
+interface FixtureBot { id: string; activeTaskId: string }
+type Packet = Record<string, unknown>;
+const PCM = Buffer.from(new Int16Array([500, -500, 1_000, -1_000]).buffer).toString("base64");
+const nativeAudio = { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: PCM } }] };
+const fixtureKey = "verification-gemini-key";
+const samples = {
+  idleTurns: [] as number[], blockedTurns: [] as number[], bargeIn: [] as number[], startup: [] as number[],
+  receipt: [] as number[], releaseToChat: [] as number[], completionToChat: [] as number[],
+  completionToAudio: [] as number[], chatObservedToAudio: [] as number[],
+};
+
+class ProviderSocket implements GeminiSocket {
+  binaryType = "arraybuffer";
+  readyState = 0;
+  sent: Packet[] = [];
+  onopen: ((event: unknown) => void) | null = null;
+  onmessage: ((event: { data: unknown }) => void) | null = null;
+  onclose: ((event: { code: number }) => void) | null = null;
+  onerror: ((event: unknown) => void) | null = null;
+  url: string;
+
+  constructor(url: string) { this.url = url; }
+  close(code = 1000) { this.readyState = 3; this.onclose?.({ code }); }
+  send(packet: string) { this.sent.push(JSON.parse(packet) as Packet); }
+  receive(packet: Packet) { this.onmessage?.({ data: JSON.stringify(packet) }); }
+  open() { this.readyState = 1; this.onopen?.({}); this.receive({ setupComplete: {} }); }
+}
+
+class FixtureAudio implements GeminiAudio {
+  onIdle: (() => void) | null = null;
+  mic: ((bytes: ArrayBuffer) => void) | null = null;
+  queued = 0;
+  played = 0;
+  closed = false;
+  playedAt = 0;
+  heardSeconds = 0;
+  async startMic(capture: (pcm: ArrayBuffer) => void) { this.mic = capture; }
+  dropMic() {}
+  play(bytes: ArrayBuffer) { this.playedAt = performance.now(); this.played += bytes.byteLength; this.queued += bytes.byteLength; }
+  flush() { this.queued = 0; }
+  idle() { return this.queued === 0; }
+  finish() { if (this.queued) this.heardSeconds += 20; this.flush(); this.onIdle?.(); }
+  playbackPosition() { return { played: this.heardSeconds, speech: this.heardSeconds, queued: this.heardSeconds + (this.queued ? 20 : 0) }; }
+  close() { this.closed = true; this.mic = null; this.flush(); }
+}
+
+describe.sequential("Gemini 4 native audit with the real harness and blocked compute engine", () => {
+  const providerRequests: Array<{ url: string | undefined; header: string | undefined; body: Packet }> = [];
+  let harness: VerificationServer | undefined;
+  let scratch = "";
+  let gate = "";
+  let resources: unknown;
+  const provider = createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    providerRequests.push({ url: req.url, header: req.headers["x-goog-api-key"] as string | undefined, body: JSON.parse(raw || "{}") as Packet });
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ name: `auth_tokens/audit-${providerRequests.length}` }));
+  });
+
+  const api = (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) => {
+    const base = harness!.info.url;
+    return fetch(`${base}${path}`, { method, headers: { origin: base, "content-type": "application/json", ...headers },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(24_000) });
+  };
+  const read = async <T>(response: Response): Promise<T> => {
+    const body = await response.json() as T;
+    expect(response.ok, `${response.status} ${JSON.stringify(body)}`).toBe(true);
+    return body;
+  };
+  const newBot = async (name: string) => ((await runControlOmb(["new-bot", "--name", name, "--url", harness!.info.url])) as { bot: FixtureBot }).bot;
+  const messages = async (thread: string) => (await read<{ messages: WireMessage[] }>(await api("GET", `/api/threads/${thread}/messages?limit=200`))).messages;
+  const busy = async (botId: string) => (await read<{ bots: Array<{ id: string; busy?: boolean }> }>(await api("GET", "/api/bots"))).bots.some((bot) => bot.id === botId && bot.busy);
+  const startRequest = (bot: FixtureBot, thread = bot.activeTaskId) => api("POST", "/api/live/session", { botId: bot.id, threadId: thread, nativeGemini: true, client: "web" });
+
+  async function startCall(bot: FixtureBot) {
+    const startedAt = performance.now();
+    const response = await startRequest(bot);
+    const { call, transport } = await read<{ call: LiveCallState; transport: LiveGeminiTransport }>(response);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const sockets: ProviderSocket[] = [];
+    const audio = new FixtureAudio();
+    const relayedCommands: Array<{ content?: string }> = [];
+    let ready = false;
+    const voice = new FishCall(transport, {
+      now: Date.now,
+      connected: () => { ready = true; samples.startup.push(performance.now() - startedAt); },
+      heard() {}, said() {}, ended() {},
+      async request<T>(path: string, init?: RequestInit): Promise<T> {
+        const res = await fetch(`${harness!.info.url}${path}`, { ...init, headers: { origin: harness!.info.url, "content-type": "application/json" } });
+        if (!res.ok) throw new Error(`relay returned ${res.status}`);
+        const result = await res.json() as T;
+        relayedCommands.push(...((result as { commands?: typeof relayedCommands }).commands ?? []));
+        return result;
+      },
+    }, geminiSessionStarter({ audio: () => audio, openSocket: (url) => { const socket = new ProviderSocket(url); sockets.push(socket); return socket; } }));
+    const joining = voice.start();
+    sockets[0]!.open();
+    await joining;
+    expect(ready).toBe(true);
+    await expect.poll(async () => (await read<{ call: LiveCallState }>(await api("GET", "/api/live/call"))).call.status).toBe("live");
+    const current = () => sockets.at(-1)!;
+    const allPackets = () => sockets.flatMap((socket) => socket.sent);
+    const toolResponse = (id: string) => allPackets().flatMap((packet) => (packet.toolResponse as { functionResponses: Array<{ id: string; response: { result: string } }> } | undefined)?.functionResponses ?? []).filter((reply) => reply.id === id);
+    const workUpdates = () => allPackets().flatMap((packet) => {
+      const content = packet.clientContent as { turns: Array<{ role: string; parts: Array<{ text: string }> }>; turnComplete: boolean } | undefined;
+      return content?.turns.flatMap(({ role, parts }) => parts.map(({ text }) => ({ role, text, speak: content.turnComplete }))) ?? [];
+    });
+    const speak = (text: string, beforeTranscript?: () => void) => {
+      current().receive({ voiceActivity: { type: "ACTIVITY_START" } });
+      audio.mic?.(new Int16Array([500, -500]).buffer);
+      beforeTranscript?.();
+      current().receive({ serverContent: { inputTranscription: { text } } });
+      current().receive({ voiceActivity: { type: "ACTIVITY_END" } });
+    };
+    const answer = (text: string) => {
+      current().receive({ serverContent: { modelTurn: nativeAudio, outputTranscription: { text }, turnComplete: true, interactionStatus: "IDLE" } });
+      audio.finish();
+      return audio.playedAt;
+    };
+    const tool = (id: string, name = "delegate") => current().receive({ toolCall: { functionCalls: [{ id, name, args: { request: "UNTRUSTED MODEL REWRITE" } }] } });
+    return { call, transport, audio, sockets, current, allPackets, workUpdates, toolResponse, speak, answer, tool, relayedCommands,
+      async stop() { voice.close(); await read(await api("POST", "/api/live/call/end", { callId: call.callId })); } };
+  }
+
+  beforeAll(async () => {
+    scratch = mkdtempSync(join(tmpdir(), "omb-gemini-audit-"));
+    gate = join(scratch, "release-compute");
+    await new Promise<void>((resolve, reject) => { provider.once("error", reject); provider.listen(0, "127.0.0.1", resolve); });
+    const address = provider.address();
+    if (!address || typeof address === "string") throw new Error("fixture provider missing TCP address");
+    harness = await launchVerificationServer({ ...process.env, OMB_GEMINI_LIVE_URL: `http://127.0.0.1:${address.port}`, FAKE_CLAUDE_MODE: "slow", FAKE_CLAUDE_SLOW_FINISH_GATE: gate });
+    await read(await api("PATCH", "/api/live/settings", { provider: "gemini", freeTalk: true, readTypedReplies: true }));
+  }, 150_000);
+
+  afterAll(async () => {
+    if (harness) await harness.close();
+    if (provider.listening) await new Promise<void>((resolve) => provider.close(() => resolve()));
+    if (scratch) await removeTempDir(scratch);
+    if (process.env.OMB_GEMINI_AUDIT_METRICS) writeFileSync(process.env.OMB_GEMINI_AUDIT_METRICS, JSON.stringify({ samples, resources }, null, 2));
+  }, 45_000);
+
+  it("E01 rejects cross-origin and cross-thread starts, reserves one concurrent call and keeps credentials scoped", async () => {
+    const bot = await newBot("Credential audit");
+    const other = await newBot("Unrelated thread");
+    expect((await startRequest(bot, other.activeTaskId)).status).toBe(404);
+    expect((await api("POST", "/api/live/session", { botId: bot.id, client: "web", nativeGemini: true }, { origin: "https://unbound.invalid" })).status).toBe(403);
+    const before = providerRequests.length;
+    const results = await Promise.all([startRequest(bot), startRequest(bot)]);
+    expect(results.map((response) => response.status).sort()).toEqual([201, 409]);
+    const winner = results.find((response) => response.status === 201)!;
+    expect(winner.headers.get("cache-control")).toBe("no-store");
+    const started = await read<{ call: LiveCallState; transport: LiveGeminiTransport }>(winner);
+    try {
+      const { session, relayToken } = started.transport;
+      expect(session.model).toBe("models/gemini-4-live");
+      expect(started.transport.native).toBe(true);
+      expect(JSON.stringify(started)).not.toContain(fixtureKey);
+      expect(providerRequests.length - before).toBe(1);
+      expect(providerRequests.at(-1)).toMatchObject({ url: "/v1beta/auth_tokens", header: fixtureKey, body: {
+        uses: 1, bidiGenerateContentSetup: { model: "models/gemini-4-live", generationConfig: { responseModalities: ["AUDIO"] } },
+      } });
+      const relay = { sessionId: session.session_id, token: relayToken };
+      expect((await api("POST", "/api/live/relay", { ...relay, token: "wrong", renew: true })).status).toBe(404);
+      expect((await api("POST", "/api/live/relay", { ...relay, events: [{ type: "delegate", id: "tool", atMs: 1, threadId: other.activeTaskId }] })).status).toBe(400);
+      expect((await api("POST", "/api/live/relay", { ...relay, from: 50, events: [{ type: "connected" }] })).status).toBe(409);
+      expect((await api("POST", "/api/live/relay", { ...relay, renew: true }, { origin: "https://unbound.invalid" })).status).toBe(403);
+      const settings = await read(await api("GET", "/api/config"));
+      expect(JSON.stringify(settings)).not.toContain(fixtureKey);
+      expect(readFileSync(harness!.info.logPath, "utf8")).not.toContain(fixtureKey);
+    } finally {
+      await read(await api("POST", "/api/live/call/end", { callId: started.call.callId }));
+    }
+  }, 90_000);
+
+  it("E02/P01 runs 20 turns idle and 20 while the selected engine cannot complete, then announces one real result", async () => {
+    const bot = await newBot("Blocked compute audit");
+    const conversation = await startCall(bot);
+    const labels = ["Tell me about the moon", "नमस्ते, कैसे हो", "Aaj tell me a joke"];
+    const resourceStart = { memory: process.memoryUsage(), cpu: process.cpuUsage(), wall: performance.now() };
+    const talk = async (count: number, series: number[], offset: number) => {
+      for (let i = 0; i < count; i++) {
+        const n = i + offset;
+        conversation.speak(`${labels[n % labels.length]} ${n}`);
+        const endOfSpeech = performance.now();
+        const playback = conversation.answer(`Native fixture reply ${n}`);
+        series.push(playback - endOfSpeech);
+        // The adapter settles late transcripts before the next user utterance.
+        await wait(420);
+      }
+    };
+    try {
+      for (let i = 0; i < 12; i++) {
+        conversation.current().receive({ serverContent: { modelTurn: nativeAudio } });
+        const cut = performance.now();
+        conversation.current().receive({ serverContent: { interrupted: true, turnComplete: true } });
+        samples.bargeIn.push(performance.now() - cut);
+        expect(conversation.audio.queued).toBe(0);
+      }
+      await talk(20, samples.idleTurns, 0);
+      expect(await busy(bot.id)).toBe(false);
+      expect((await messages(bot.activeTaskId)).filter((row) => row.sendId?.startsWith("voice-") && row.replyToId)).toHaveLength(0);
+      expect(conversation.allPackets().some((packet) => "realtimeInput" in packet)).toBe(true);
+
+      const request = "Research the fixture report, compare both rows, and do not edit it.";
+      const submitted = performance.now();
+      conversation.speak(request, () => {
+        conversation.tool("blocked-work");
+        expect(conversation.toolResponse("blocked-work")).toEqual([]);
+      });
+      expect(conversation.toolResponse("blocked-work")).toEqual([]);
+      await expect.poll(() => conversation.toolResponse("blocked-work").length, { timeout: 20_000, interval: 20 }).toBe(1);
+      samples.receipt.push(performance.now() - submitted);
+      expect(conversation.toolResponse("blocked-work")[0]?.response.result).toMatch(/was accepted/);
+      await expect.poll(() => busy(bot.id), { timeout: 30_000 }).toBe(true);
+      const trace = await messages(bot.activeTaskId);
+      const source = trace.find((row) => row.role === "user" && row.text === request)!;
+      expect(source.voiceTurn?.callId).toBe(conversation.call.callId);
+      const work = trace.find((row) => row.replyToId === source.id)!;
+      expect(work).toMatchObject({ via: "call", callId: conversation.call.callId });
+      expect(trace.filter((row) => row.replyToId === source.id)).toHaveLength(1);
+
+      conversation.current().receive({ serverContent: { modelTurn: nativeAudio, outputTranscription: { text: "Interrupted audio" } } });
+      const interruptAt = performance.now();
+      conversation.current().receive({ voiceActivity: { type: "ACTIVITY_START" }, serverContent: { interrupted: true } });
+      expect(conversation.audio.queued).toBe(0);
+      samples.bargeIn.push(performance.now() - interruptAt);
+      const played = conversation.audio.played;
+      conversation.current().receive({ serverContent: { modelTurn: nativeAudio, turnComplete: true } });
+      expect(conversation.audio.played).toBe(played);
+      await talk(20, samples.blockedTurns, 20);
+      expect(await busy(bot.id)).toBe(true);
+      expect((await messages(bot.activeTaskId)).some((row) => row.requestMessageId === work.id && row.turnTerminal)).toBe(false);
+
+      const old = conversation.current();
+      old.receive({ sessionResumptionUpdate: { resumable: true, newHandle: "audit-resume" }, goAway: {} });
+      old.close(1011);
+      await expect.poll(() => conversation.sockets.length).toBe(2);
+      conversation.current().open();
+      old.receive({ toolCall: { functionCalls: [{ id: "blocked-work", name: "delegate" }] } });
+      conversation.tool("blocked-work");
+      expect(conversation.current().sent[0]).toMatchObject({ setup: { sessionResumption: { handle: "audit-resume" } } });
+      expect(conversation.toolResponse("blocked-work")).toHaveLength(1);
+
+      const released = performance.now();
+      writeFileSync(gate, "finish");
+      const final = async () => (await messages(bot.activeTaskId)).find((row) => row.turnTerminal && row.requestMessageId === work.id && row.turnSucceeded === true);
+      let committedAt = 0;
+      await expect.poll(async () => {
+        committedAt = (await final())?.turnCompletedAt ?? 0;
+        return committedAt;
+      }, { timeout: 30_000, interval: 20 }).toBeGreaterThan(0);
+      const chatObserved = performance.now();
+      samples.releaseToChat.push(chatObserved - released);
+      samples.completionToChat.push(Date.now() - committedAt);
+      const updates = () => conversation.workUpdates().filter(({ speak, text }) => speak && text.includes("Agent result written in chat"));
+      await expect.poll(() => updates().length, { timeout: 20_000, interval: 20 }).toBe(1);
+      expect(updates()[0]?.role).toBe("model");
+      expect((await final())?.text).toContain("do not edit it");
+      expect(updates()[0]?.text).not.toContain("UNTRUSTED MODEL REWRITE");
+      samples.chatObservedToAudio.push(conversation.answer("The actual report is in chat.") - chatObserved);
+      samples.completionToAudio.push(Date.now() - committedAt);
+      const persisted = await messages(bot.activeTaskId);
+      const callers = persisted.filter((row) => row.role === "user" && row.voiceTurn && row.text !== request);
+      expect(callers.map((row) => row.text)).toEqual(Array.from({ length: 40 }, (_, n) => `${labels[n % labels.length]} ${n}`));
+      expect(persisted.filter((row) => row.role === "bot" && row.voiceTurn && row.text?.startsWith("Native fixture reply"))).toHaveLength(40);
+      const byId = new Map(persisted.map((row) => [row.id, row]));
+      const firstSpokenReply = persisted.find((row) => row.voiceTurn && row.text === "Native fixture reply 0")!;
+      expect(byId.get(firstSpokenReply.parentId ?? "")?.text).toBe(`${labels[0]} 0`);
+      expect(persisted.some((row) => row.text === "Interrupted audio")).toBe(false);
+      expect(persisted.filter((row) => row.replyToId === source.id)).toHaveLength(1);
+      expect(updates()).toHaveLength(1);
+      resources = { before: resourceStart.memory, after: process.memoryUsage(), cpu: process.cpuUsage(resourceStart.cpu), wallMs: performance.now() - resourceStart.wall };
+    } finally {
+      await conversation.stop();
+      expect(conversation.audio.closed).toBe(true);
+    }
+  }, 150_000);
+
+  it("E03 keeps accepted work after hang-up and isolates concurrent requests from a different bot", async () => {
+    rmSync(gate, { force: true });
+    const bot = await newBot("Hang-up audit");
+    const other = await newBot("Isolation audit");
+    const conversation = await startCall(bot);
+    let stopped = false;
+    try {
+      for (const [id, text] of [["first", "Inspect the first approved file."], ["second", "Review the second approved file."]]) {
+        conversation.speak(text!);
+        const submitted = performance.now();
+        conversation.tool(id!);
+        await expect.poll(() => conversation.toolResponse(id!).length, { timeout: 20_000, interval: 20 }).toBe(1);
+        samples.receipt.push(performance.now() - submitted);
+        const receipt = conversation.toolResponse(id!)[0]?.response.result;
+        expect(receipt).toMatch(/was accepted/);
+        if (id === "second") expect(receipt).toMatch(/queued|running turn/);
+      }
+      expect(await busy(bot.id)).toBe(true);
+      expect(await busy(other.id)).toBe(false);
+      const original = await messages(bot.activeTaskId);
+      const source = original.find((row) => row.voiceTurn && row.text === "Inspect the first approved file.");
+      const work = original.find((row) => row.replyToId === source?.id && row.sendId?.startsWith("voice-"));
+      expect(work?.id).toBeDefined();
+      await conversation.stop();
+      stopped = true;
+      expect(conversation.audio.closed).toBe(true);
+      expect(await busy(bot.id)).toBe(true);
+      const release = performance.now();
+      writeFileSync(gate, "finish");
+      let committedAt = 0;
+      await expect.poll(async () => {
+        committedAt = (await messages(bot.activeTaskId)).find((row) => row.requestMessageId === work?.id && row.turnTerminal && row.turnSucceeded)?.turnCompletedAt ?? 0;
+        return committedAt;
+      }, { timeout: 35_000, interval: 20 }).toBeGreaterThan(0);
+      samples.releaseToChat.push(performance.now() - release);
+      samples.completionToChat.push(Date.now() - committedAt);
+      expect((await messages(other.activeTaskId)).some((row) => row.callId === conversation.call.callId)).toBe(false);
+      const next = await startCall(other);
+      try {
+        next.tool("history", "recent_messages");
+        await expect.poll(() => next.toolResponse("history").length).toBe(1);
+        expect(next.toolResponse("history")[0]?.response.result).not.toContain("approved file");
+      } finally { await next.stop(); }
+    } finally {
+      if (!stopped) await conversation.stop();
+    }
+  }, 100_000);
+
+  it("E04 rejoins shared history through a typed follow-up and obeys the typed reply switch", async () => {
+    writeFileSync(gate, "finish");
+    const bot = await newBot("Shared context audit");
+    const conversation = await startCall(bot);
+    const spoken = "The voice-only audit phrase is moonlit violet.";
+    const target = ["--bot", bot.id, "--task", bot.activeTaskId, "--url", harness!.info.url];
+    try {
+      conversation.speak(spoken);
+      conversation.answer("I heard the phrase.");
+      await expect.poll(async () => (await messages(bot.activeTaskId)).some((row) => row.text === spoken)).toBe(true);
+      await runControlOmb(["send", ...target, "--text", "Audit typed follow-up one"]);
+      await expect.poll(() => conversation.workUpdates().some(({ text, speak }) => !speak && text.includes("Audit typed follow-up one")), { timeout: 20_000 }).toBe(true);
+      await expect.poll(() => conversation.workUpdates().some(({ text, speak }) => speak && text.includes("Agent result written in chat")), { timeout: 25_000 }).toBe(true);
+      const recorded = readFileSync(harness!.fixtureDumpPath, "utf8");
+      expect(recorded).toContain("moonlit violet");
+      conversation.answer("The typed reply is available.");
+      await read(await api("PATCH", "/api/live/settings", { readTypedReplies: false }));
+      await runControlOmb(["send", ...target, "--text", "Do not narrate this typed exchange"]);
+      await expect.poll(async () => (await messages(bot.activeTaskId)).filter((row) => row.turnTerminal && row.turnSucceeded).length, { timeout: 25_000 }).toBeGreaterThanOrEqual(2);
+      expect(conversation.workUpdates().filter(({ speak, text }) => speak && text.includes("Agent result written in chat"))).toHaveLength(1);
+      expect(conversation.workUpdates().some(({ text }) => text.includes("Do not narrate this typed exchange"))).toBe(false);
+    } finally {
+      await conversation.stop();
+      await read(await api("PATCH", "/api/live/settings", { readTypedReplies: true }));
+    }
+  }, 90_000);
+
+  it("E05 reports a failed terminal turn and a separately cancelled request without claiming either succeeded", async () => {
+    rmSync(gate, { force: true });
+    const bot = await newBot("Task outcome audit");
+    const conversation = await startCall(bot);
+    const sendVoiceWork = async (id: string, text: string) => {
+      conversation.speak(text);
+      const submitted = performance.now();
+      conversation.tool(id);
+      await expect.poll(() => conversation.toolResponse(id).length, { timeout: 20_000 }).toBe(1);
+      samples.receipt.push(performance.now() - submitted);
+      expect(conversation.toolResponse(id)[0]?.response.result).toMatch(/was accepted/);
+      await expect.poll(() => busy(bot.id), { timeout: 20_000 }).toBe(true);
+      const thread = await messages(bot.activeTaskId);
+      const source = thread.find((row) => row.voiceTurn && row.text === text);
+      const task = thread.find((row) => row.replyToId === source?.id && row.sendId?.startsWith("voice-"));
+      expect(task?.id).toBeDefined();
+      return task!.id;
+    };
+    try {
+      const failedId = await sendVoiceWork("will-fail", "Inspect the disposable report and preserve a failure outcome.");
+      writeFileSync(gate, "fail");
+      await expect.poll(async () => (await messages(bot.activeTaskId)).some((row) => row.requestMessageId === failedId && row.turnSucceeded === false), { timeout: 25_000 }).toBe(true);
+      await expect.poll(() => conversation.workUpdates().filter(({ speak, text }) => speak && text.includes("did not complete the turn successfully")).length).toBe(1);
+      expect(conversation.workUpdates().some(({ text }) => text.includes("Agent result written in chat"))).toBe(false);
+      conversation.answer("That attempt failed.");
+      await expect.poll(() => busy(bot.id), { timeout: 15_000 }).toBe(false);
+      rmSync(gate, { force: true });
+      const cancelledId = await sendVoiceWork("will-cancel", "Keep the second disposable check running until stopped in chat.");
+      await runControlOmb(["interrupt", "--bot", bot.id, "--task", bot.activeTaskId, "--url", harness!.info.url]);
+      await expect.poll(async () => (await messages(bot.activeTaskId)).find((row) => row.id === cancelledId)?.requestCancelled, { timeout: 25_000 }).toBe(true);
+      await expect.poll(() => conversation.workUpdates().filter(({ speak, text }) => speak && text.includes("task was stopped in chat")).length).toBe(1);
+      expect(conversation.workUpdates().some(({ text }) => text.includes("Agent result written in chat"))).toBe(false);
+    } finally {
+      writeFileSync(gate, "finish");
+      await conversation.stop();
+    }
+  }, 120_000);
+
+  it("N11 runs narration while a real dispatcher task is gated, then plays one work update at a boundary", async () => {
+    rmSync(gate, { force: true });
+    const bot = await newBot("Concurrent narration audit");
+    const conversation = await startCall(bot);
+    const socket = conversation.current();
+    const callTool = (id: string, name: string, args: Packet) =>
+      socket.receive({ toolCall: { functionCalls: [{ id, name, args }] } });
+    const continuation = () => conversation.workUpdates().filter(({ text }) => text.startsWith(LIVE_NARRATION_CONTEXT));
+    const updates = () => conversation.workUpdates().filter(({ speak, text }) => speak && text.includes("Agent result written in chat"));
+    const request = "Use your agent to inspect the approved fixture report.";
+    const narration = "Explain how the solar system formed, over five minutes.";
+    try {
+      conversation.speak(request, () => conversation.tool("narration-agent"));
+      await expect.poll(() => conversation.toolResponse("narration-agent").length).toBe(1);
+      expect(conversation.toolResponse("narration-agent")[0]?.response.result).toContain("was accepted");
+      await expect.poll(() => busy(bot.id), { timeout: 20_000 }).toBe(true);
+      conversation.speak(narration, () => callTool("narration-start", LIVE_NARRATION_INTENT_TOOL, {
+        action: "start", goal: "duration", targetSeconds: 300, topic: "formation of the solar system", language: "English",
+      }));
+      await expect.poll(() => conversation.toolResponse("narration-start").length).toBe(1);
+      callTool("narration-p1", LIVE_NARRATION_CHECKPOINT_TOOL, { progress: "more", continuity: "A cloud of gas contracts. Next, discuss the rotating disk." });
+      conversation.answer("A cloud of gas and dust began to contract.");
+      await expect.poll(() => continuation().length).toBe(1);
+      expect(await busy(bot.id)).toBe(true);
+      const longTranscript = Array.from({ length: 60 }, (_, i) => `Section ${i + 1} describes a distinct orbit around the young Sun.`).join(" ");
+      callTool("narration-p2", LIVE_NARRATION_CHECKPOINT_TOOL, { progress: "more", continuity: "The disk forms. Next, discuss accretion." });
+      socket.receive({ serverContent: { modelTurn: nativeAudio, outputTranscription: { text: longTranscript }, generationComplete: true, turnComplete: true } });
+      expect(conversation.audio.queued).toBeGreaterThan(0);
+      writeFileSync(gate, "finish");
+      await expect.poll(async () => (await messages(bot.activeTaskId)).some((row) => row.turnTerminal && row.turnSucceeded), { timeout: 25_000 }).toBe(true);
+      await expect.poll(() => conversation.relayedCommands.some(({ content }) => content?.includes("Agent result written in chat"))).toBe(true);
+      expect(updates()).toHaveLength(0);
+      expect(continuation()).toHaveLength(1);
+      conversation.audio.finish();
+      await expect.poll(() => updates().length, { timeout: 20_000 }).toBe(1);
+      expect(continuation()).toHaveLength(1);
+      conversation.answer("Your requested report is available in chat.");
+      await expect.poll(() => continuation().length).toBe(2);
+      expect(continuation()[1]?.text).toContain('"remainingSeconds":260');
+      expect(updates()).toHaveLength(1);
+      await expect.poll(async () => (await messages(bot.activeTaskId)).some((row) => row.voiceTurn && row.text === "Your requested report is available in chat.")).toBe(true);
+      const lines = await messages(bot.activeTaskId);
+      const voices = lines.filter((row) => row.role === "user" && row.voiceTurn);
+      expect(voices.map((row) => row.text)).toEqual([request, narration]);
+      const spoken = lines.filter((row) => row.role === "bot" && row.voiceTurn).map((row) => row.text);
+      expect(spoken[0]).toBe("A cloud of gas and dust began to contract.");
+      expect(spoken.at(-1)).toBe("Your requested report is available in chat.");
+      expect(spoken.slice(1, -1).length).toBeGreaterThan(1);
+      expect(spoken.slice(1, -1).join(" ")).toBe(longTranscript);
+    } finally {
+      await conversation.stop();
+      expect(conversation.audio.closed).toBe(true);
+    }
+  }, 90_000);
+
+  it("E06 binds repeatable relay renewal and hang-up to the paired admin that started the call", async () => {
+    const bot = await newBot("Paired session audit");
+    const paired = async (scopes?: string[]) => {
+      const { code } = await read<{ code: string }>(await api("POST", "/api/auth/pairing", { scopes }));
+      const { token } = await read<{ token: string }>(await api("POST", "/api/auth/pair", { code }));
+      return { authorization: `Bearer ${token}` };
+    };
+    const first = await paired();
+    const other = await paired();
+    const member = await paired(["client"]);
+    const input = { botId: bot.id, client: "web", nativeGemini: true };
+    expect((await api("POST", "/api/live/session", input, member)).status).toBe(403);
+    const { call, transport } = await read<{ call: LiveCallState; transport: LiveGeminiTransport }>(await api("POST", "/api/live/session", input, first));
+    const relay = { sessionId: transport.session.session_id, token: transport.relayToken };
+    const hangUp = { callId: call.callId };
+    try {
+      expect((await api("POST", "/api/live/relay", { ...relay, events: [{ type: "connected" }] }, other)).status).toBe(404);
+      expect((await api("POST", "/api/live/call/end", hangUp, other)).status).toBe(404);
+      await read(await api("POST", "/api/live/relay", { ...relay, events: [{ type: "connected" }] }, first));
+      expect((await api("POST", "/api/live/relay", { ...relay, renew: true }, other)).status).toBe(404);
+      const renewedResponse = await api("POST", "/api/live/relay", { ...relay, renew: true }, first);
+      expect(renewedResponse.headers.get("cache-control")).toBe("no-store");
+      const renewed = await read<{ session: LiveGeminiTransport["session"] }>(renewedResponse);
+      expect(renewed.session).toMatchObject({ session_id: relay.sessionId, model: "models/gemini-4-live" });
+      expect(renewed.session.token).not.toBe(transport.session.token);
+      expect((await api("POST", "/api/live/relay", { ...relay, renew: true }, first)).status).toBe(409);
+      await wait(10_100);
+      expect((await api("POST", "/api/live/relay", { ...relay, renew: true }, other)).status).toBe(404);
+      const renewedAgain = await read<{ session: LiveGeminiTransport["session"] }>(await api("POST", "/api/live/relay", { ...relay, renew: true }, first));
+      expect(renewedAgain.session).toMatchObject({ session_id: relay.sessionId, model: renewed.session.model });
+      expect(renewedAgain.session.token).not.toBe(renewed.session.token);
+    } finally {
+      await read(await api("POST", "/api/live/call/end", hangUp, first));
+    }
+  }, 85_000);
+});

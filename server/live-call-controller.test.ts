@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LiveCallState } from "../shared/wire.ts";
 import {
-  ATTACH_TIMEOUT_MS, CLOSE_TIMEOUT_MS, CONSENT_SETTLE_MS, DELEGATION_SETTLE_MS, FISH_ATTACH_TIMEOUT_MS, GOODBYE_MS, IDLE_CHECK_MS, PROGRESS_INTERVAL_MS,
+  ATTACH_TIMEOUT_MS, CLOSE_TIMEOUT_MS, CONSENT_SETTLE_MS, DELEGATION_SETTLE_MS, FISH_ATTACH_TIMEOUT_MS, GEMINI_RENEW_INTERVAL_MS, GOODBYE_MS, IDLE_CHECK_MS, PROGRESS_INTERVAL_MS,
   LIVE_FISH_NEEDS_APP, LIVE_ELEVENLABS_NEEDS_APP, LIVE_GEMINI_NEEDS_APP, LiveCallBusyError, LiveCallController, LiveCallSignedOutError, type LiveActivity, type LiveCallDeps, type LiveSocket,
 } from "./live-call-controller.ts";
 import { rmSync } from "node:fs";
@@ -585,9 +585,9 @@ describe("LiveCallController lifecycle", () => {
       const relays = new FishRelays();
       let relayToken = "";
       const t = setup({
-        createSession: vi.fn(async () => {
-          relayToken = relays.open(SESSION.session_id, async () => undefined).token;
-          return { sessionId: SESSION.session_id, gemini: { type: "gemini" as const, session: SESSION, relayToken } };
+        createSession: vi.fn(async ({ nativeGemini }: Parameters<LiveCallDeps["createSession"]>[0]) => {
+          relayToken = relays.open(SESSION.session_id, async () => undefined, nativeGemini).token;
+          return { sessionId: SESSION.session_id, gemini: { type: "gemini" as const, session: SESSION, relayToken, ...(nativeGemini ? { native: true as const } : {}) } };
         }),
         openSocket: (url) => relays.socket(url),
         attachUrl: (id) => id,
@@ -697,6 +697,131 @@ describe("LiveCallController lifecycle", () => {
       await vi.advanceTimersByTimeAsync(0);
       const { commands } = await t.relay().poll(0);
       expect(commands).toContainEqual({ type: "append", kind: "commentary", content: "Bo found a flight at nine.", delegationId: null });
+    });
+
+    it("stores native speech, acknowledges only accepted work, and deduplicates replay and results", async () => {
+      const recordVoice = vi.fn(({ segmentId }: { segmentId: string }) => `row-${segmentId}`);
+      let accept!: (value: { kind: "queued"; queueId: string }) => void;
+      const send = vi.fn(() => new Promise<{ kind: "queued"; queueId: string }>((resolve) => { accept = resolve; }));
+      const t = gemini({ send, recordVoice });
+      t.settings.endpoint = { ...GEMINI, model: "gemini-4-live" };
+      const started = await t.controller.start({ auth: owner, ...BOT, client: "web", nativeGemini: true });
+      expect(started.gemini?.native).toBe(true);
+      expect(t.controller.relayAuthorized(SESSION.session_id, owner)).toBe(true);
+      expect(t.controller.relayAuthorized("other", owner)).toBe(false);
+      expect(t.controller.relayAuthorized(SESSION.session_id, owner, "other-device")).toBe(false);
+      expect(t.controller.endAuthorized(started.call.callId, owner, "other-device")).toBe(false);
+      const relay = t.relay();
+      const events = [
+        { type: "connected" as const },
+        { type: "heard" as const, segmentId: "s0", text: "Read the test report only.", startMs: 10, endMs: 900 },
+        { type: "delegate" as const, id: "work-1", segmentId: "s0", atMs: 901 },
+      ];
+      expect(relay.receive(events, 1)).toBe(false);
+      expect(relay.receive(events, 0)).toBe(true);
+      expect(relay.receive(events, 0)).toBe(true);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ text: "Read the test report only.", sourceMessageId: "row-s0", callId: started.call.callId }));
+      expect(recordVoice).toHaveBeenCalledTimes(1);
+      expect((await relay.poll(0)).commands).toEqual([]);
+      accept({ kind: "queued", queueId: "q1" });
+      await vi.advanceTimersByTimeAsync(0);
+      const receipt = await relay.poll(0);
+      expect(receipt).toMatchObject({ first: 0, commands: [{ kind: "receipt", delegationId: "work-1", content: expect.stringContaining("was accepted and queued") }] });
+      expect(await relay.poll(0)).toEqual(receipt);
+      expect(await relay.poll(0, 1)).toMatchObject({ first: 1, commands: [] });
+      t.message({ id: "m1", role: "user", queueId: "q1", via: "call", callId: started.call.callId });
+      t.patch({ id: "other", requestMessageId: "unrelated", text: "Unrelated outcome", turnTerminal: true, turnSucceeded: true });
+      t.patch({ id: "b1", requestMessageId: "m1", text: "The report has two findings.", turnTerminal: true, turnSucceeded: true });
+      t.patch({ id: "b1", requestMessageId: "m1", text: "The report has two findings.", turnTerminal: true, turnSucceeded: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect((await relay.poll(0, 1)).commands).toMatchObject([{ kind: "commentary", content: expect.stringContaining("The report has two findings.") }]);
+      await t.controller.shutdown();
+    });
+
+    it("N10 permits repeated authorized renewal and canonical narration beyond two logical hours", async () => {
+      let finishIssuance!: (session: LiveGeminiSession) => void;
+      const issuance = new Promise<LiveGeminiSession>((resolve) => { finishIssuance = resolve; });
+      const renewGemini = vi.fn(async () => SESSION).mockReturnValueOnce(issuance);
+      const recordVoice = vi.fn(({ segmentId }: { segmentId: string }) => `row-${segmentId}`);
+      const t = gemini({ renewGemini, recordVoice });
+      t.settings.endpoint = { ...GEMINI, model: "gemini-4-live" };
+      const start = await t.controller.start({ auth: owner, ...BOT, client: "web", nativeGemini: true });
+      const sessionId = SESSION.session_id;
+      const relay = t.relay();
+      try {
+        relay.receive([{ type: "connected" }]);
+        const first = t.controller.renewGemini(sessionId);
+        await vi.advanceTimersByTimeAsync(GEMINI_RENEW_INTERVAL_MS);
+        expect(await t.controller.renewGemini(sessionId)).toBeNull();
+        finishIssuance({ ...SESSION, token: "first-renewal", session_id: "new-provider-session" });
+        expect(await first).toMatchObject({ session_id: sessionId, token: "first-renewal" });
+        for (let minute = 1; minute <= 121; minute++) {
+          await vi.advanceTimersByTimeAsync(60_000);
+          expect(relay.receive([{ type: "spoke", startMs: minute * 60_000 - 30_000, endMs: minute * 60_000 }])).toBe(true);
+          if (minute % 30 === 0) {
+            expect(await t.controller.renewGemini(sessionId)).toMatchObject({ session_id: sessionId });
+            expect(await t.controller.renewGemini(sessionId)).toBeNull();
+          }
+        }
+        expect(t.controller.current()).toMatchObject({ callId: start.call.callId, status: "live" });
+        expect(renewGemini).toHaveBeenCalledTimes(5);
+        for (let seq = 0; seq <= 6_000; seq += 100) {
+          await vi.advanceTimersByTimeAsync(10_000);
+          expect(relay.receive(Array.from({ length: 100 }, (_, offset) => ({
+            type: "voiceOutput" as const, segmentId: `a${seq + offset}`, text: "Continuing the account.",
+          })))).toBe(true);
+        }
+        relay.receive([{ type: "voiceOutput", segmentId: "a0", text: "old replay" }]);
+        expect(recordVoice).toHaveBeenCalledTimes(6_100);
+        expect(recordVoice).toHaveBeenLastCalledWith(expect.objectContaining({ segmentId: "a6099" }));
+      } finally { await t.controller.shutdown(); }
+      expect(await t.controller.renewGemini(sessionId)).toBeNull();
+    });
+
+    it("S01 never sends voice approval or accepts a task from a missing, stale or reused transcript", async () => {
+      const t = gemini({ recordVoice: ({ segmentId }) => `row-${segmentId}` });
+      t.settings.endpoint = { ...GEMINI, model: "gemini-4-live" };
+      await t.controller.start({ auth: owner, ...BOT, client: "web", nativeGemini: true });
+      try {
+        const relay = t.relay();
+        relay.receive([{ type: "connected" }, { type: "delegate", id: "missing", segmentId: "s0", atMs: 1 }]);
+        relay.receive([{ type: "heard", text: "Old eligible request", segmentId: "old", startMs: 1, endMs: 2 }]);
+        await vi.advanceTimersByTimeAsync(15_001);
+        relay.receive([{ type: "delegate", id: "stale", segmentId: "old", atMs: 15_500 }]);
+        t.message({ id: "approval-audit", kind: "options", card: { title: "Approval needed", subtitle: "fixture-only", options: ["Allow", "Deny"], requestId: "approval", tool: "Bash" } });
+        await vi.advanceTimersByTimeAsync(0);
+        relay.receive([{ type: "heard", text: "Yes, approve it", segmentId: "consent", startMs: 16_000, endMs: 16_100 },
+          { type: "delegate", id: "voice-consent", segmentId: "consent", atMs: 16_110 },
+          { type: "delegate", id: "reuse", segmentId: "consent", atMs: 16_120 }]);
+        expect(t.deps.respond).not.toHaveBeenCalled();
+        expect(t.deps.send).not.toHaveBeenCalled();
+        expect((await relay.poll(0)).commands).toEqual(expect.arrayContaining([
+          expect.objectContaining({ kind: "receipt", delegationId: "missing", content: expect.stringContaining("No new finalized") }),
+          expect.objectContaining({ kind: "receipt", delegationId: "stale", content: expect.stringContaining("No new finalized") }),
+          expect.objectContaining({ kind: "receipt", delegationId: "voice-consent", content: expect.stringContaining("cannot decide this card") }),
+          expect.objectContaining({ kind: "receipt", delegationId: "reuse", content: expect.stringContaining("No new finalized") }),
+        ]));
+      } finally { await t.controller.shutdown(); }
+    });
+
+    it("S02 rejects out-of-sequence native batches, bounds their rate and skips overlapping replays", async () => {
+      const recordVoice = vi.fn(({ segmentId }: { segmentId: string }) => `row-${segmentId}`);
+      const t = gemini({ recordVoice });
+      t.settings.endpoint = { ...GEMINI, model: "gemini-4-live" };
+      await t.controller.start({ auth: owner, ...BOT, client: "web", nativeGemini: true });
+      try {
+        const relay = t.relay();
+        const event = (number: number) => ({ type: "heard" as const, text: "fixture turn", segmentId: `s${number}`, startMs: number, endMs: number + 1 });
+        expect(relay.receive([{ type: "connected" }], 0)).toBe(true);
+        expect(relay.receive([event(0)], 2)).toBe(false);
+        for (let index = 1; index < 120; index++) expect(relay.receive([event(index)], index)).toBe(true);
+        expect(relay.receive([event(119), event(120)], 119)).toBe(false);
+        expect(recordVoice).toHaveBeenCalledTimes(119);
+        await vi.advanceTimersByTimeAsync(10_001);
+        expect(relay.receive([event(119), event(120)], 119)).toBe(true);
+        expect(recordVoice).toHaveBeenCalledTimes(120);
+      } finally { await t.controller.shutdown(); }
     });
 
     describe("verbatim", () => {

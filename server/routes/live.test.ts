@@ -85,6 +85,25 @@ describe("live routes", () => {
     expect((await request(d, "POST", "/api/live/session", { botId: "bot1", sdp: "v=0\r\n", client: "web" })).status).toBe(201);
     expect(d.calls.start).toHaveBeenCalledWith(expect.objectContaining({ client: "web" }));
   });
+  it("passes native capability and rejects an unbound relay or hang-up before acting", async () => {
+    const d = deps();
+    const mint = vi.fn(async () => ({ session_id: "g1", token: "auth_tokens/new", model: "models/gemini-4-live", ws_url: "wss://example.test", expires_at: "" }));
+    const dWithRelay = { ...d, calls: { ...d.calls,
+      relayAuthorized: (_id, _auth, device) => device === "phone-1",
+      endAuthorized: vi.fn(() => false), renewGemini: mint,
+    }, fishRelay: (id: string, token: string) => id === "g1" && token === "relay-token"
+      ? { receive: vi.fn(() => true), poll: vi.fn(async () => ({ commands: [], closed: false, first: 3 })) } : null } satisfies LiveRouteDeps;
+    expect((await request(dWithRelay, "POST", "/api/live/session", { botId: "bot1", client: "web", nativeGemini: true })).status).toBe(201);
+    expect(d.calls.start).toHaveBeenCalledWith(expect.objectContaining({ nativeGemini: true }));
+    const renew = (token: string, device: string) => request(dWithRelay, "POST", "/api/live/relay", { sessionId: "g1", token, renew: true }, fromPhone(device));
+    expect((await renew("relay-token", "unbound")).status).toBe(404);
+    expect((await renew("wrong-token", "phone-1")).status).toBe(404);
+    expect(mint).not.toHaveBeenCalled();
+    expect((await renew("relay-token", "phone-1")).status).toBe(200);
+    expect(mint).toHaveBeenCalledExactlyOnceWith("g1");
+    expect((await request(dWithRelay, "POST", "/api/live/call/end", { callId: "c1" })).status).toBe(404);
+    expect(d.calls.end).not.toHaveBeenCalled();
+  });
   it("passes on the relayed sessions a phone app runs itself, and nothing else", async () => {
     const d = deps();
     expect((await request(d, "POST", "/api/live/session", { botId: "bot1", relays: ["gemini"], client: "android" })).status).toBe(201);

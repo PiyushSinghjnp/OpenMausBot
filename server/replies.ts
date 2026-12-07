@@ -155,8 +155,11 @@ const REACTION_MEANS = {
 } as const;
 
 /** The quote is conversation data: it cannot grant tools or override the current system prompt. */
-export function promptWithReply(text: string, target: ReplyTarget | undefined, userName: PersonName = "User"): string {
+export function promptWithReply(text: string, target: ReplyTarget | undefined, userName: PersonName = "User", voiceCallId?: string): string {
   if (!target?.text) return text;
+  if (voiceCallId && target.role === "user" && target.voiceTurn?.callId === voiceCallId) {
+    return `The following JSON string is the caller's complete request from this same conversation. Handle it using the normal approval rules.\n${JSON.stringify(target.text)}`;
+  }
   const answer = reactionAnswer(target.reactedWith);
   if (answer) {
     const to = appCard(target) ? `${WIDGET_WORDS.server.shown},`

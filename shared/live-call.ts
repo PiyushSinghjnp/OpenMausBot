@@ -2,6 +2,15 @@ import { FULL_ANSWER_IN_CHAT } from "../packages/phone-protocol/src/live-call.ts
 
 export * from "../packages/phone-protocol/src/live-call.ts";
 
+export const NATIVE_GEMINI_MODEL = "gemini-4-live";
+export const LIVE_VOICE_STATUS_TOOL = "get_task_status";
+export const LIVE_VOICE_HISTORY_TOOL = "recent_messages";
+export const LIVE_VOICE_CONTEXT_PREFIX = "[OpenMausBot work context]";
+export const LIVE_NARRATION_CONTEXT = "[OpenMausBot narration context]";
+export const LIVE_NARRATION_INTENT_TOOL = "set_narration_intent";
+export const LIVE_NARRATION_CHECKPOINT_TOOL = "save_narration_checkpoint";
+export const LIVE_TYPED_CONTEXT = "[OpenMausBot typed message]";
+
 export const LIVE_STANDBY_IDLE_SECONDS_DEFAULT = 15;
 
 /** GPT-Live caps each append at 500 tokens. A 500 UTF-8 byte budget is

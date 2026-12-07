@@ -33,7 +33,7 @@ export interface LiveSessionWiringInput {
 /** How a Live call's session starts and is followed, per provider: GPT-Live's WebRTC session and sideband on OpenAI or
  * Azure, or a Fish Audio agent, Gemini Live session or ElevenLabs agent conversation followed through its client's relay. */
 export function liveSessionWiring(input: LiveSessionWiringInput): {
-  calls: Pick<LiveCallDeps, "codexRefusal" | "fishRefusal" | "geminiRefusal" | "elevenlabsRefusal" | "createSession" | "openSocket" | "attachUrl">;
+  calls: Pick<LiveCallDeps, "codexRefusal" | "fishRefusal" | "geminiRefusal" | "elevenlabsRefusal" | "createSession" | "renewGemini" | "openSocket" | "attachUrl">;
   fishRelay: LiveRouteDeps["fishRelay"];
 } {
   const relays = new FishRelays();
@@ -107,7 +107,9 @@ export function liveSessionWiring(input: LiveSessionWiringInput): {
       fishRefusal: (auth) => fishLiveCallRefusal(auth, { othersOnLoopback: input.othersOnLoopback() }),
       geminiRefusal: (auth) => geminiLiveCallRefusal(auth, { othersOnLoopback: input.othersOnLoopback() }),
       elevenlabsRefusal: (auth) => elevenLabsLiveCallRefusal(auth, { othersOnLoopback: input.othersOnLoopback() }),
-      createSession: async ({ key, endpoint, sdp, botId, threadId, voice, standby, standbyIdleSeconds, verbatim }) => {
+      renewGemini: ({ key, endpoint, botId, threadId, voice }) => createGeminiLiveSession({ key, endpoint, voice, bot: input.bot(botId),
+        history: input.history(threadId), cloudHome: input.cloudHome, historyLimits: input.historyLimits?.(), nativeGemini: true, fetchImpl }),
+      createSession: async ({ key, endpoint, sdp, botId, threadId, voice, standby, standbyIdleSeconds, verbatim, nativeGemini }) => {
         const historyLimits = input.historyLimits?.();
         if (endpoint.provider === "codex") {
           const config = input.codex?.();
@@ -115,10 +117,11 @@ export function liveSessionWiring(input: LiveSessionWiringInput): {
           return createCodexLiveSession({ ...config, sdp, voice });
         }
         if (endpoint.provider === "gemini") {
-          const session = await createGeminiLiveSession({ key, endpoint, voice, bot: input.bot(botId), history: verbatim ? [] : input.history(threadId), cloudHome: input.cloudHome, historyLimits, verbatim, fetchImpl });
+          const session = await createGeminiLiveSession({ key, endpoint, voice, bot: input.bot(botId), history: verbatim ? [] : input.history(threadId), cloudHome: input.cloudHome, historyLimits, verbatim, nativeGemini, fetchImpl });
           // Gemini has nothing to end: the session ends when the client closes it, and the token is single use.
-          const { token } = relays.open(session.session_id, async () => undefined);
-          return { sessionId: session.session_id, gemini: { type: "gemini", session, relayToken: token, ...(verbatim ? { verbatim: true as const } : {}) } };
+          const { token } = relays.open(session.session_id, async () => undefined, nativeGemini);
+          return { sessionId: session.session_id, gemini: { type: "gemini", session, relayToken: token, ...(verbatim ? { verbatim: true as const } : {}),
+            ...(nativeGemini ? { native: true as const } : {}) } };
         }
         if (endpoint.provider === "elevenlabs") {
           const session = await startElevenLabs(key, endpoint, botId, threadId);

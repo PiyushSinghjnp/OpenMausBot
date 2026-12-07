@@ -2,6 +2,7 @@
 // the call only through what this relays to POST /api/live/relay, and the bot's replies come back the same way.
 import type { AgentSessionCallbacks } from "@fishaudio/agent-client";
 import type { LiveFishRelayCommand, LiveFishRelayEvent, LiveFishSessionToken } from "../../shared/wire";
+import { LIVE_VOICE_CONTEXT_PREFIX, LIVE_VOICE_HISTORY_TOOL, LIVE_VOICE_STATUS_TOOL } from "../../shared/live-call";
 
 /** The client tool the Fish agent calls to delegate; set up on the agent as a client tool with `expects_response`. */
 export const FISH_DELEGATE_TOOL = "delegate";
@@ -13,12 +14,15 @@ const MAX_EVENTS_PER_POST = 20;
 const MAX_TEXT = 2_000;
 const RETRY_MS = 1_000;
 const MAX_POLL_FAILURES = 5;
+const MAX_NATIVE_OUTBOX = 120;
+const NATIVE_SPEECH_REPORT_MS = 15_000;
 /** Words for the agent wait while the person is mid-sentence, but no longer than this if no end of it is heard. */
 export const HOLD_WHILE_HEARD_MS = 8_000;
 
 /** The part of `@fishaudio/agent-client` 1.x `AgentSession` a call uses. */
 export interface FishAgentSession {
   sendUserMessage(text: string, options?: { audio?: boolean }): void;
+  sendWorkUpdate?(text: string, speak: boolean): void;
   setMicMuted(muted: boolean): Promise<void>;
   end(): Promise<void>;
 }
@@ -30,6 +34,9 @@ export interface FishSessionOptions<S extends RelaySession = LiveFishSessionToke
   sessionToken: S;
   /** The session only hears: what the agent says is neither played nor reported, and its tool calls are not run. */
   earsOnly?: boolean;
+  native?: boolean;
+  signal?: AbortSignal;
+  renew?: () => Promise<S>;
   clientTools: Record<string, (params: Record<string, unknown>, context: { callId: string }) => Promise<unknown>>;
   clientToolTimeoutMs: number;
   callbacks: {
@@ -38,6 +45,8 @@ export interface FishSessionOptions<S extends RelaySession = LiveFishSessionToke
     onModeChange(mode: string): void;
     onUserTranscript(event: { segmentId: string; text: string; final: boolean }): void;
     onAgentResponseDelta(event: { segmentId: string; text: string }): void;
+    onAgentAudioChunk?(): void;
+    onAgentResponseFinal?(event: { segmentId: string; text: string }): void;
     onNotice?(text: string | null): void;
     onError(error: { code?: string }): void;
   };
@@ -85,18 +94,21 @@ export interface FishCallHooks {
   now(): number;
 }
 
-type RelayAnswer = { commands: LiveFishRelayCommand[]; closed: boolean };
+type RelayAnswer = { commands: LiveFishRelayCommand[]; closed: boolean; first?: number };
 
 export class FishCall<S extends RelaySession = LiveFishSessionToken> {
-  private readonly transport: { session: S; relayToken: string; verbatim?: true };
+  private readonly transport: { session: S; relayToken: string; verbatim?: true; native?: true };
   private readonly hooks: FishCallHooks;
   private readonly starter: FishSessionStarter<S>;
+  private readonly lifetime = new AbortController();
   private readonly startedAt: number;
   private session: FishAgentSession | null = null;
   private closed = false;
   private outbox: LiveFishRelayEvent[] = [];
   /** How many events the relay has taken; a retried batch carries its first one's number, so none is applied twice. */
   private delivered = 0;
+  private received = 0;
+  private latestSegment: string | undefined;
   private flushing: Promise<void> | null = null;
   private readonly segmentStarts = new Map<string, number>();
   private speakingSince: number | null = null;
@@ -106,19 +118,33 @@ export class FishCall<S extends RelaySession = LiveFishSessionToken> {
   private held: string[] = [];
   private holdTimer: ReturnType<typeof setTimeout> | null = null;
 
-  constructor(transport: { session: S; relayToken: string; verbatim?: true }, hooks: FishCallHooks, starter: FishSessionStarter<S>) {
+  constructor(transport: { session: S; relayToken: string; verbatim?: true; native?: true }, hooks: FishCallHooks, starter: FishSessionStarter<S>) {
     this.transport = transport;
     this.hooks = hooks;
     this.starter = starter;
     this.startedAt = hooks.now();
   }
 
+  private readonly onPageHide = () => {
+    if (this.closed) return;
+    this.close();
+    this.hooks.ended("client_left");
+  };
+
   /** Joins the session; rejects as the starter does, e.g. with code `mic_permission_denied` or a NotAllowedError. */
   async start(): Promise<void> {
+    if (this.transport.native && typeof window !== "undefined") window.addEventListener("pagehide", this.onPageHide);
     const session = await this.starter({
       sessionToken: this.transport.session,
       ...(this.transport.verbatim ? { earsOnly: true } : {}),
-      clientTools: { [FISH_DELEGATE_TOOL]: (_params, context) => this.delegate(context.callId) },
+      ...(this.transport.native ? { native: true, signal: this.lifetime.signal, renew: () => this.renew() } : {}),
+      clientTools: {
+        [FISH_DELEGATE_TOOL]: (_params, context) => this.delegate(context.callId),
+        ...(this.transport.native ? {
+          [LIVE_VOICE_STATUS_TOOL]: (_params: Record<string, unknown>, context: { callId: string }) => this.voiceQuery(context.callId, "status"),
+          [LIVE_VOICE_HISTORY_TOOL]: (_params: Record<string, unknown>, context: { callId: string }) => this.voiceQuery(context.callId, "recent"),
+        } : {}),
+      },
       clientToolTimeoutMs: CLIENT_TOOL_TIMEOUT_MS,
       callbacks: {
         onConnect: () => {
@@ -133,9 +159,17 @@ export class FishCall<S extends RelaySession = LiveFishSessionToken> {
         onModeChange: (mode) => this.onMode(mode),
         onUserTranscript: (event) => this.onTranscript(event),
         onAgentResponseDelta: (event) => this.hooks.said(event.text),
+        ...(this.transport.native ? {
+          onAgentAudioChunk: () => this.onAgentAudioChunk(),
+          onAgentResponseFinal: ({ segmentId, text }: { segmentId: string; text: string }) =>
+            this.relay({ type: "voiceOutput", segmentId, text: text.slice(0, MAX_TEXT) }),
+        } : {}),
         onNotice: (text) => this.hooks.notice?.(text),
         onError: (error) => this.relay({ type: "error", code: /^[\w.-]{1,40}$/.test(error.code ?? "") ? error.code! : "error" }),
       },
+    }).catch((error: unknown) => {
+      if (this.transport.native) this.close();
+      throw error;
     });
     if (this.closed) {
       void session.end().catch(() => undefined);
@@ -158,6 +192,8 @@ export class FishCall<S extends RelaySession = LiveFishSessionToken> {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    if (this.transport.native && typeof window !== "undefined") window.removeEventListener("pagehide", this.onPageHide);
+    this.lifetime.abort();
     if (this.holdTimer) clearTimeout(this.holdTimer);
     this.holdTimer = null;
     this.held = [];
@@ -186,7 +222,10 @@ export class FishCall<S extends RelaySession = LiveFishSessionToken> {
     const startMs = this.segmentStarts.get(event.segmentId)!;
     this.segmentStarts.delete(event.segmentId);
     const text = event.text.trim().slice(0, MAX_TEXT);
-    if (text) this.relay({ type: "heard", text, startMs, endMs: Math.max(startMs, this.now()) });
+    if (text) {
+      if (this.transport.native) this.latestSegment = event.segmentId;
+      this.relay({ type: "heard", text, startMs, endMs: Math.max(startMs, this.now()), ...(this.transport.native ? { segmentId: event.segmentId } : {}) });
+    }
     // Every finished utterance of a verbatim call is a request: nothing waits for the agent to choose to delegate it.
     if (verbatim && text) this.relay({ type: "delegate", id: `utterance-${++this.utterances}`, atMs: this.now() });
     if (verbatim) this.hooks.hearing?.(false);
@@ -194,18 +233,51 @@ export class FishCall<S extends RelaySession = LiveFishSessionToken> {
 
   private onMode(mode: string): void {
     if (mode === "speaking") {
-      this.speakingSince ??= this.now();
+      if (this.speakingSince === null) {
+        this.speakingSince = this.now();
+        if (this.transport.native) this.reportSpeech(this.speakingSince);
+      }
       return;
     }
-    if (this.speakingSince === null) return;
-    this.relay({ type: "spoke", startMs: this.speakingSince, endMs: this.now() });
+    this.reportSpeech(this.now());
     this.speakingSince = null;
+  }
+
+  private onAgentAudioChunk(): void {
+    const now = this.now();
+    if (this.speakingSince !== null && now - this.speakingSince >= NATIVE_SPEECH_REPORT_MS) this.reportSpeech(now);
+  }
+
+  private reportSpeech(endMs: number): void {
+    if (this.speakingSince === null) return;
+    this.relay({ type: "spoke", startMs: this.speakingSince, endMs });
+    this.speakingSince = endMs;
   }
 
   /** The harness reads the request from what it heard, never from the agent's arguments. */
   private delegate(callId: string): Promise<unknown> {
+    if (this.transport.native) {
+      return this.requestVoiceReceipt({ type: "delegate", id: callId, atMs: this.now(), segmentId: this.latestSegment });
+    }
     const id = callId.replace(/[^\w.:-]/g, "").slice(0, 120) || `d${this.hooks.now()}`;
-    const answer = new Promise<string | null>((resolve) => {
+    const receipt = this.waitForReceipt(id);
+    this.relay({ type: "delegate", id, atMs: this.now() });
+    return receipt.then((content) => content ?? "I am working on it; the result will follow as an update.");
+  }
+
+  private voiceQuery(id: string, query: "status" | "recent"): Promise<unknown> {
+    return this.requestVoiceReceipt({ type: "voiceQuery", id, query });
+  }
+
+  private async requestVoiceReceipt(event: Extract<LiveFishRelayEvent, { type: "delegate" | "voiceQuery" }>): Promise<string> {
+    if (this.closed || !/^[\w.:-]{1,120}$/.test(event.id) || this.waiting.has(event.id)) return "This call request could not be submitted.";
+    const receipt = this.waitForReceipt(event.id);
+    this.relay(event);
+    return await receipt ?? "The harness did not confirm acceptance. Check chat or ask for task status before retrying.";
+  }
+
+  private waitForReceipt(id: string): Promise<string | null> {
+    return new Promise<string | null>((resolve) => {
       const timer = setTimeout(() => {
         if (this.waiting.get(id) === done) this.waiting.delete(id);
         resolve(null);
@@ -216,12 +288,15 @@ export class FishCall<S extends RelaySession = LiveFishSessionToken> {
       };
       this.waiting.set(id, done);
     });
-    this.relay({ type: "delegate", id, atMs: this.now() });
-    return answer.then((content) => content ?? "I am working on it; the result will follow as an update.");
   }
 
   private relay(event: LiveFishRelayEvent): void {
     if (this.closed) return;
+    if (this.transport.native && this.outbox.length >= MAX_NATIVE_OUTBOX) {
+      this.close();
+      this.hooks.ended("relay_unavailable");
+      return;
+    }
     this.outbox.push(event);
     this.flushing ??= this.flush().finally(() => {
       this.flushing = null;
@@ -238,7 +313,8 @@ export class FishCall<S extends RelaySession = LiveFishSessionToken> {
         this.outbox.splice(0, events.length);
         this.apply(answer);
       } catch {
-        await new Promise((resolve) => setTimeout(resolve, RETRY_MS));
+        if (this.closed) return;
+        await this.waitToRetry(RETRY_MS);
       }
     }
   }
@@ -252,28 +328,50 @@ export class FishCall<S extends RelaySession = LiveFishSessionToken> {
         this.apply(answer);
         if (answer.closed) return;
       } catch {
+        if (this.closed) return;
         // Unreachable, the harness can neither answer nor end the call, so it is not left running on Fish.
         if (++failures >= MAX_POLL_FAILURES) {
           this.close();
           this.hooks.ended("relay_unavailable");
           return;
         }
-        await new Promise((resolve) => setTimeout(resolve, RETRY_MS * failures));
+        await this.waitToRetry(RETRY_MS * failures);
       }
     }
+  }
+
+  private waitToRetry(delay: number): Promise<void> {
+    const { signal } = this.lifetime;
+    if (signal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", done);
+        resolve();
+      };
+      const timer = setTimeout(done, delay);
+      signal.addEventListener("abort", done, { once: true });
+    });
   }
 
   private post(body: { events?: LiveFishRelayEvent[]; from?: number; wait?: boolean }): Promise<RelayAnswer> {
     return this.hooks.request<RelayAnswer>("/api/live/relay", {
       method: "POST",
-      body: JSON.stringify({ sessionId: this.transport.session.session_id, token: this.transport.relayToken, ...body }),
+      ...(this.transport.native ? { signal: this.lifetime.signal } : {}),
+      body: JSON.stringify({ sessionId: this.transport.session.session_id, token: this.transport.relayToken, ...body,
+        ...(this.transport.native ? { ack: this.received } : {}) }),
       timeoutMs: 25_000,
     });
   }
 
   private apply(answer: RelayAnswer): void {
-    for (const command of answer.commands ?? []) {
+    const commands = answer.commands ?? [];
+    const first = answer.first;
+    const start = first === undefined ? 0 : Math.max(0, this.received - first);
+    if (first !== undefined && first > this.received) return;
+    for (const command of commands.slice(start)) {
       if (this.closed) return;
+      if (first !== undefined) this.received += 1;
       if (command.type === "close") {
         this.close();
         return;
@@ -283,9 +381,13 @@ export class FishCall<S extends RelaySession = LiveFishSessionToken> {
         continue;
       }
       const waiter = command.delegationId ? this.waiting.get(command.delegationId) : undefined;
-      if (waiter) {
+      if (waiter && (!this.transport.native || command.kind === "receipt")) {
         this.waiting.delete(command.delegationId!);
         waiter(command.content);
+        continue;
+      }
+      if (this.transport.native) {
+        if (command.kind !== "receipt") this.session?.sendWorkUpdate?.(`${LIVE_VOICE_CONTEXT_PREFIX} ${command.content}`, command.kind !== "thinking");
         continue;
       }
       // A status note is for the agent to know, not to read out.
@@ -293,6 +395,14 @@ export class FishCall<S extends RelaySession = LiveFishSessionToken> {
       else if (this.holdTimer) this.held.push(command.content);
       else this.session?.sendUserMessage(`${FISH_UPDATE_PREFIX} ${command.content}`, { audio: true });
     }
+  }
+
+  private async renew(): Promise<S> {
+    const result = await this.hooks.request<{ session: S }>("/api/live/relay", {
+      method: "POST", signal: this.lifetime.signal, timeoutMs: 25_000,
+      body: JSON.stringify({ sessionId: this.transport.session.session_id, token: this.transport.relayToken, renew: true }),
+    });
+    return result.session;
   }
 
   private releaseHeld(): void {

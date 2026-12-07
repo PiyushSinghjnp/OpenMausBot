@@ -28,7 +28,8 @@ exception: `OMB_OPENAI_LIVE_URL` crosses when it is a loopback
 `http://127.0.0.1:PORT` (the fake GPT-Live that
 `node --experimental-strip-types server/testing/fake-openai-live.ts` prints),
 and `OMB_OPENAI_LIVE_KEY` crosses only with it, so that key can only ever
-reach the fake.
+reach the fake. For Gemini, set `OMB_GEMINI_LIVE_URL` to a fixture’s loopback
+HTTP address. The launcher pins `gemini-4-live` and injects a fixed test key.
 
 Pass the printed URL explicitly from a second terminal:
 

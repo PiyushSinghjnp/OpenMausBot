@@ -307,7 +307,8 @@ async function startFishCall(target: { botId: string; threadId: string; provider
   const verbatim = wish ? { verbatim: true } : {};
   const result = await deps.request<{ call: LiveCallState; transport: LiveFishTransport | LiveGeminiTransport | LiveElevenLabsTransport | { type: "webrtc" } }>("/api/live/session", {
     method: "POST",
-    body: JSON.stringify({ botId: target.botId, threadId: target.threadId, client: liveClient(deps.capabilities()), ...verbatim }),
+    body: JSON.stringify({ botId: target.botId, threadId: target.threadId, client: liveClient(deps.capabilities()), ...verbatim,
+      ...(target.provider === "gemini" && !wish ? { nativeGemini: true } : {}) }),
     timeoutMs: 35_000,
   });
   if (mine !== generation) {
@@ -338,8 +339,16 @@ async function startFishCall(target: { botId: string; threadId: string; provider
     notice: (text) => {
       if (mine === generation && isLiveCallRunning(state.phase)) set({ notice: text });
     },
-    ended: () => {
+    ended: (reason) => {
       if (mine !== generation) return;
+      if (transport.type === "gemini" && transport.native && reason === "gemini_quota") {
+        void dropped("Gemini reached a Live quota or rate limit.");
+        return;
+      }
+      if (transport.type === "gemini" && transport.native && (reason === "connection_lost" || reason === "relay_unavailable")) {
+        void dropped(t("call.live.dropped"));
+        return;
+      }
       // Closing the call drops its queued `ended` report, so the server hears of it here.
       if (state.callId) void endOnServer(state.callId);
       onSessionClosed();

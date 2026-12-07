@@ -470,3 +470,97 @@ call, titles off, one spoken request ("what is six times seven"), hung up.
   `src/components/ChatView.via-call.test.ts`).
 - SIGINT to the exact `ui launch` pid removed its data directory and the driver
   was stopped; `ps` showed no fixture, preview, driver or browser process left.
+
+## Gemini 4 Live native audio
+
+From a source checkout with the project dependencies installed, set the model
+in the PowerShell window that starts the harness.
+
+```powershell
+$env:OMB_GEMINI_LIVE_MODEL = 'gemini-4-live'
+pnpm dev:server
+```
+
+Use `pnpm dev` in another window for the local browser, or also run
+`pnpm dev:desktop` for Electron. A saved `live.geminiModel` in the host's
+`config.json` can pin the same model. The environment setting takes precedence.
+Choose **Gemini** in the existing Live settings and turn off **Read the bot's
+replies word for word**. Use the Gemini key already saved in **Settings → AI →
+Other services**. Native audio and the selected bot's compute engine each use
+their existing credentials. The existing provider and default model settings
+still apply when the model is unpinned.
+
+- The Gemini endpoint gets microphone audio, the bot profile, a bounded thread
+  excerpt, and the redacted task updates applicable to the call. The browser
+  gets a single-use constrained token. Raw audio stays out of the thread and
+  logs. Final user speech and completed, played assistant responses go into the
+  same chat as text, with voice provenance. Interrupted assistant responses
+  remain captions during the call.
+- The existing dispatcher processes the full caller request via a link to its
+  transcript row. Its model, tools, memory, and approval policy apply. Use the
+  chat card to approve, deny, or provide required input. The existing **Read
+  replies to typed messages** setting also governs whether typed exchanges
+  during the call are sent to the voice in this mode. The next compute turn
+  receives eligible voice context through existing replay and resume cursors.
+  Requests that need the bot's private memory go through that compute agent.
+- An active call can resume across socket changes. If Google declines a resume,
+  the harness can issue one fresh token for the same call using recent chat.
+  Earlier voice context may be lost. Hang-up releases media and independent
+  agent work continues. The existing inactivity rule applies, with a maximum
+  native call length of 60 minutes. Gemini's generation limits govern the
+  length of each spoken answer.
+- For iPhone Safari, use the paired admin browser session on the workspace's
+  existing private HTTPS URL. With Tailscale, enable HTTPS certificates and
+  use the printed HTTPS link from `openmausbot serve --tailscale`. Use the
+  existing HTTPS pairing flow and keep Safari in the foreground. See
+  [self-hosting](../self-hosting.md) and the [phone web app](../phone-web-app.md).
+
+### Verification
+
+Run the focused tests, type checks, build, and packaging smoke test from a
+checkout with the locked dependencies installed.
+
+```powershell
+pnpm exec vitest run server/live-gemini.test.ts server/live-fish.test.ts server/routes/live.test.ts server/live-call-controller.test.ts server/live-call.e2e.test.ts server/delta-context.test.ts src/lib/live-call-gemini.test.ts src/lib/live-call-fish.test.ts src/lib/live-call-media.test.ts src/components/CallView.journeys.test.ts src/components/LiveCallSettings.verbatim.dom.test.ts
+pnpm typecheck
+pnpm lint
+pnpm build
+pnpm test:packaged-server
+```
+
+On Windows Electron and then on iPhone Safari over private HTTPS, use the same
+test thread to check the full integration.
+
+1. Start from each existing call entry point and speak English, Hindi, and
+   Hinglish. Interrupt while the voice speaks. Check that the previous audio
+   stops, the new request is heard, and completed turns appear once in chat.
+2. Ask the selected bot to read a known test file. Keep talking while it works.
+   Verify one linked task, its written result, and one spoken update. Exercise
+   an approval with a disposable task and decide it using the chat card.
+3. Type during the call and check the existing typed-reply setting. Drop the
+   connection briefly while work runs and check for duplicate tasks or updates
+   after reconnect. Hang up while a task runs, verify its result in chat, and
+   ask a typed follow-up about the earlier voice conversation.
+4. Test microphone denial, mute, switching to headphones, and revocation.
+   Check that the microphone is released after the call and that another
+   device cannot control or relay the call. Use an isolated profile for an
+   invalid-key test. Compare the call, chat, and settings against the baseline.
+
+Use the existing system or device volume control for speaker mute. Background
+and locked-screen Safari calling and native phone-app support for this path
+remain outside verified coverage.
+
+### Long narration
+
+Isolated 25- and 30-minute runs streamed simulated PCM through the native
+adapter, relay, and call controller. Both used the default five-minute idle
+timeout and simulated Gemini reconnects at 10 and 20 minutes. Before the fix,
+the call stopped at five minutes during playback. The relay now reports
+ongoing speech from audio chunks with a 15-second minimum interval. Both runs
+played to completion, and the idle timer still ended each call after silence.
+
+A separate fixture sent a one-line response followed by Gemini's completion
+event. The call stayed live and waited for input. A real-provider long-story
+test still needs a key available to an isolated run. Ask for one continuous
+25-minute story, remain silent, and record the audio duration and whether a
+provider completion, interruption, reconnect, or call timeout ended playback.

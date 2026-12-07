@@ -4,16 +4,19 @@ const MIC_RATE = 16_000;
 const SPEAKER_RATE = 24_000;
 /** About 100 ms of microphone audio per message. */
 const MIC_CHUNK = MIC_RATE / 10;
+const NATIVE_MIC_CHUNK = MIC_RATE / 25;
 
 export interface GeminiAudio {
   /** Opens the microphone; rejects as getUserMedia does, e.g. with NotAllowedError. */
   startMic(onChunk: (pcm: ArrayBuffer) => void): Promise<void>;
   /** Drops microphone audio not yet sent as a chunk, e.g. what was captured while muted. */
   dropMic(): void;
-  play(pcm: ArrayBuffer): void;
+  setMicEnabled?(on: boolean): void;
+  play(pcm: ArrayBuffer): void | false;
   /** Stops what is playing and queued, when the person talks over the agent. */
   flush(): void;
   idle(): boolean;
+  playbackPosition?(): { played: number; speech: number; queued: number };
   /** Called when the last queued audio has played. */
   onIdle: (() => void) | null;
   close(): void;
@@ -27,12 +30,14 @@ const WORKLET = `registerProcessor("omb-mic", class extends AudioWorkletProcesso
 /** Linear resampling to 16 kHz 16-bit PCM; keeps the fractional position between calls. */
 export class MicResampler {
   private readonly step: number;
+  private readonly chunk: number;
   private position = 0;
   private last = 0;
   private pending: number[] = [];
 
-  constructor(inputRate: number) {
+  constructor(inputRate: number, chunk = MIC_CHUNK) {
     this.step = inputRate / MIC_RATE;
+    this.chunk = chunk;
   }
 
   /** Returns whole chunks of MIC_CHUNK samples ready to send. */
@@ -48,8 +53,8 @@ export class MicResampler {
     this.position -= input.length;
     if (input.length) this.last = input[input.length - 1];
     const chunks: ArrayBuffer[] = [];
-    while (this.pending.length >= MIC_CHUNK) {
-      const samples = this.pending.splice(0, MIC_CHUNK);
+    while (this.pending.length >= this.chunk) {
+      const samples = this.pending.splice(0, this.chunk);
       const pcm = new Int16Array(samples.length);
       samples.forEach((s, i) => (pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff));
       chunks.push(pcm.buffer);
@@ -70,19 +75,75 @@ export function pcm16ToFloat(pcm: ArrayBuffer): Float32Array<ArrayBuffer> {
   return out;
 }
 
-export function browserGeminiAudio(speakerRate = SPEAKER_RATE): GeminiAudio {
+type ScheduledAudio = { start: number; buffer: AudioBuffer; audible: Uint8Array | null };
+
+function audibleBlocks(samples: Float32Array, rate: number): Uint8Array {
+  const block = Math.max(1, Math.round(rate / 50));
+  const audible = new Uint8Array(Math.ceil(samples.length / block));
+  for (let i = 0; i < samples.length; i += block) {
+    const end = Math.min(i + block, samples.length);
+    let energy = 0;
+    for (let j = i; j < end; j++) energy += samples[j] ** 2;
+    if (energy / (end - i) >= 0.000001) audible[i / block] = 1;
+  }
+  return audible;
+}
+
+export function browserGeminiAudio(speakerRate = SPEAKER_RATE, maxBufferedSeconds = Infinity, playbackBlocked?: (blocked: boolean) => void): GeminiAudio {
   let context: AudioContext | null = new AudioContext();
   let stream: MediaStream | null = null;
+  let micEnabled = true;
+  let source: MediaStreamAudioSourceNode | null = null;
   let node: AudioWorkletNode | null = null;
   let resampler: MicResampler | null = null;
-  const playing = new Set<AudioBufferSourceNode>();
+  const playing = new Map<AudioBufferSourceNode, ScheduledAudio>();
+  let played = 0;
+  let speech = 0;
   let nextAt = 0;
+  const elapsed = (scheduled: ScheduledAudio, now: number) =>
+    Math.max(0, Math.min(scheduled.buffer.duration, now - scheduled.start));
+  const voiced = (scheduled: ScheduledAudio, duration: number) => {
+    if (!scheduled.audible) return duration;
+    const blockSeconds = Math.max(1, Math.round(speakerRate / 50)) / speakerRate;
+    let heard = 0;
+    for (let i = 0; i < scheduled.audible.length && i * blockSeconds < duration; i++) {
+      if (scheduled.audible[i]) heard += Math.min(blockSeconds, duration - i * blockSeconds);
+    }
+    return heard;
+  };
+  const account = (scheduled: ScheduledAudio, duration: number) => {
+    played += duration;
+    speech += voiced(scheduled, duration);
+  };
+  let retryPlayback: (() => void) | undefined;
+  const clearPlaybackRetry = () => {
+    if (!retryPlayback) return;
+    document.removeEventListener("pointerup", retryPlayback, true);
+    document.removeEventListener("keydown", retryPlayback, true);
+    retryPlayback = undefined;
+  };
+  const resumePlayback = () => {
+    if (!context || context.state === "running") return;
+    void context.resume().then(() => {
+      if (context?.state === "running" && retryPlayback) {
+        clearPlaybackRetry();
+        playbackBlocked?.(false);
+      }
+    }, () => undefined);
+    if (!playbackBlocked || retryPlayback) return;
+    retryPlayback = resumePlayback;
+    document.addEventListener("pointerup", retryPlayback, true);
+    document.addEventListener("keydown", retryPlayback, true);
+    playbackBlocked(true);
+  };
   const audio: GeminiAudio = {
     onIdle: null,
     async startMic(onChunk) {
       stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
       if (!context) return void stream.getTracks().forEach((track) => track.stop());
-      await context.resume().catch(() => undefined);
+      if (!micEnabled) audio.setMicEnabled?.(false);
+      if (playbackBlocked) resumePlayback();
+      else await context.resume().catch(() => undefined);
       const url = URL.createObjectURL(new Blob([WORKLET], { type: "application/javascript" }));
       try {
         await context.audioWorklet.addModule(url);
@@ -90,17 +151,29 @@ export function browserGeminiAudio(speakerRate = SPEAKER_RATE): GeminiAudio {
         URL.revokeObjectURL(url);
       }
       if (!context) return;
-      const mic = new MicResampler(context.sampleRate);
+      const mic = new MicResampler(context.sampleRate, playbackBlocked ? NATIVE_MIC_CHUNK : MIC_CHUNK);
       resampler = mic;
       node = new AudioWorkletNode(context, "omb-mic");
-      node.port.onmessage = (event: MessageEvent<Float32Array>) => mic.push(event.data).forEach(onChunk);
-      context.createMediaStreamSource(stream).connect(node);
+      node.port.onmessage = (event: MessageEvent<Float32Array>) => {
+        if (micEnabled) mic.push(event.data).forEach(onChunk);
+      };
+      source = context.createMediaStreamSource(stream);
+      source.connect(node);
+      // Pull the capture worklet on WebKit. Its output buffers stay silent.
+      if (playbackBlocked) node.connect(context.destination);
     },
     dropMic() {
       resampler?.drop();
     },
+    setMicEnabled(on) {
+      micEnabled = on;
+      resampler?.drop();
+      for (const track of stream?.getAudioTracks() ?? []) track.enabled = on;
+    },
     play(pcm) {
       if (!context) return;
+      if (playbackBlocked) resumePlayback();
+      if (Math.max(0, nextAt - context.currentTime) + pcm.byteLength / (speakerRate * 2) > maxBufferedSeconds) return false;
       const samples = pcm16ToFloat(pcm);
       if (!samples.length) return;
       const buffer = context.createBuffer(1, samples.length, speakerRate);
@@ -109,27 +182,52 @@ export function browserGeminiAudio(speakerRate = SPEAKER_RATE): GeminiAudio {
       source.buffer = buffer;
       source.connect(context.destination);
       nextAt = Math.max(nextAt, context.currentTime);
-      source.start(nextAt);
+      const scheduled = { start: nextAt, buffer, audible: playbackBlocked ? audibleBlocks(samples, speakerRate) : null };
+      source.start(scheduled.start);
       nextAt += buffer.duration;
-      playing.add(source);
+      playing.set(source, scheduled);
       source.onended = () => {
-        playing.delete(source);
+        if (!playing.delete(source)) return;
+        account(scheduled, buffer.duration);
+        source.disconnect();
         if (!playing.size) audio.onIdle?.();
       };
     },
     flush() {
-      for (const source of playing) {
+      for (const [source, scheduled] of playing) {
+        if (context) account(scheduled, elapsed(scheduled, context.currentTime));
         source.onended = null;
         try { source.stop(); } catch { /* not started yet */ }
+        source.disconnect();
       }
       playing.clear();
       nextAt = 0;
     },
     idle: () => playing.size === 0,
+    playbackPosition() {
+      const now = context?.currentTime ?? 0;
+      let rendered = played;
+      let audible = speech;
+      let queued = played;
+      for (const scheduled of playing.values()) {
+        const duration = elapsed(scheduled, now);
+        rendered += duration;
+        audible += voiced(scheduled, duration);
+        queued += scheduled.buffer.duration;
+      }
+      return { played: rendered, speech: audible, queued };
+    },
     close() {
+      clearPlaybackRetry();
       audio.flush();
-      node?.disconnect();
+      if (node) {
+        node.port.onmessage = null;
+        node.port.close();
+        node.disconnect();
+      }
       node = null;
+      source?.disconnect();
+      source = null;
       stream?.getTracks().forEach((track) => track.stop());
       stream = null;
       void context?.close().catch(() => undefined);

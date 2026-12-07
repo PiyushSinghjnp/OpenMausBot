@@ -254,12 +254,17 @@ export class FishRelay implements LiveSocket {
   private waiter: (() => void) | null = null;
   private ended: Promise<unknown> | null = null;
   private received = 0;
+  private sent = 0;
+  private receiveWindow = 0;
+  private receivedInWindow = 0;
+  private readonly native: boolean;
 
-  constructor(input: { sessionId: string; token: string; endSession: () => Promise<unknown>; forget: () => void }) {
+  constructor(input: { sessionId: string; token: string; endSession: () => Promise<unknown>; forget: () => void; native?: boolean }) {
     this.sessionId = input.sessionId;
     this.token = Buffer.from(input.token);
     this.endSession = input.endSession;
     this.forget = input.forget;
+    this.native = input.native === true;
   }
 
   holds(token: string): boolean {
@@ -275,7 +280,7 @@ export class FishRelay implements LiveSocket {
     } catch {
       return;
     }
-    const kind = /^session\.(instructions|thinking|commentary|speech)\.append$/.exec(String(event.type))?.[1] as "instructions" | "thinking" | "commentary" | "speech" | undefined;
+    const kind = /^session\.(instructions|thinking|commentary|speech|receipt)\.append$/.exec(String(event.type))?.[1] as Extract<LiveFishRelayCommand, { type: "append" }>["kind"] | undefined;
     if (kind) {
       if (typeof event.content !== "string" || !event.content) return;
       this.push({ type: "append", kind, content: event.content, delegationId: typeof event.delegation_id === "string" ? event.delegation_id : null });
@@ -297,12 +302,22 @@ export class FishRelay implements LiveSocket {
   }
 
   /** The client's reports, in order. Before the client has joined only `connected`, `ended` and `error` count. */
-  receive(events: LiveFishRelayEvent[], from = this.received): void {
+  receive(events: LiveFishRelayEvent[], from = this.received): boolean {
+    if (this.native && from > this.received) return false;
     // A batch the client retries after a lost answer starts at events already taken; those are skipped.
     const fresh = events.slice(Math.max(0, this.received - from));
+    if (this.native && fresh.length) {
+      const now = Date.now();
+      if (now - this.receiveWindow >= 10_000) {
+        this.receiveWindow = now;
+        this.receivedInWindow = 0;
+      }
+      if (this.receivedInWindow + fresh.length > 120) return false;
+      this.receivedInWindow += fresh.length;
+    }
     this.received = Math.max(this.received, from + events.length);
     for (const event of fresh) {
-      if (this.readyState === SOCKET.closed) return;
+      if (this.readyState === SOCKET.closed) break;
       if (event.type === "connected") {
         if (this.readyState !== SOCKET.connecting) continue;
         this.readyState = SOCKET.open;
@@ -319,18 +334,31 @@ export class FishRelay implements LiveSocket {
       }
       if (this.readyState !== SOCKET.open) continue;
       if (event.type === "heard") {
+        if (this.native) {
+          if (event.segmentId) this.deliver({ type: "session.voice.final", role: "user", id: event.segmentId, text: event.text });
+          continue;
+        }
         // GPT-Live's deltas are fragments glued as sent; a whole Fish utterance needs its own space.
         this.deliver({ type: "session.input_transcript.delta", delta: `${event.text} `, start_ms: event.startMs, end_ms: event.endMs });
       } else if (event.type === "spoke") {
         this.deliver({ type: "session.output_transcript.delta", start_ms: event.startMs, end_ms: event.endMs });
       } else if (event.type === "delegate") {
-        this.deliver({ type: "session.delegation.created", delegation: { id: event.id, target: "client" }, offset_ms: event.atMs });
+        this.deliver({ type: "session.delegation.created", delegation: { id: event.id, target: "client" }, offset_ms: event.atMs, segment_id: event.segmentId });
+      } else if (this.native && event.type === "voiceOutput") {
+        this.deliver({ type: "session.voice.final", role: "bot", id: event.segmentId, text: event.text });
+      } else if (this.native && event.type === "voiceQuery") {
+        this.deliver({ type: "session.voice.query", id: event.id, query: event.query });
       }
     }
+    return true;
   }
 
   /** The queued commands, waiting up to `waitMs` for one. A newer poll answers an older one with nothing. */
-  async poll(waitMs: number): Promise<{ commands: LiveFishRelayCommand[]; closed: boolean }> {
+  async poll(waitMs: number, ack = 0): Promise<{ commands: LiveFishRelayCommand[]; closed: boolean; first?: number }> {
+    if (this.native && ack > this.sent && ack <= this.sent + this.queue.length) {
+      this.queue.splice(0, ack - this.sent);
+      this.sent = ack;
+    }
     if (!this.queue.length && this.readyState !== SOCKET.closed && waitMs > 0) {
       this.wake();
       await new Promise<void>((resolve) => {
@@ -344,11 +372,17 @@ export class FishRelay implements LiveSocket {
         this.waiter = done;
       });
     }
+    if (this.native) return { first: this.sent, commands: this.queue.slice(), closed: this.readyState === SOCKET.closed };
     const commands = this.queue.splice(0);
     return { commands, closed: this.readyState === SOCKET.closed };
   }
 
   private push(command: LiveFishRelayCommand): void {
+    if (this.native && this.queue.length >= MAX_QUEUED_COMMANDS) {
+      this.close();
+      this.onclose?.({});
+      return;
+    }
     this.queue.push(command);
     if (this.queue.length > MAX_QUEUED_COMMANDS) this.queue.splice(0, this.queue.length - MAX_QUEUED_COMMANDS);
     this.wake();
@@ -375,10 +409,10 @@ export class FishRelays {
   private readonly relays = new Map<string, FishRelay>();
 
   /** A relay for a session just created; its token goes only to the client that started the call. */
-  open(sessionId: string, endSession: () => Promise<unknown>): { relay: FishRelay; token: string } {
+  open(sessionId: string, endSession: () => Promise<unknown>, native = false): { relay: FishRelay; token: string } {
     const token = randomBytes(32).toString("base64url");
     this.relays.get(sessionId)?.close();
-    const relay = new FishRelay({ sessionId, token, endSession, forget: () => {
+    const relay = new FishRelay({ sessionId, token, endSession, native, forget: () => {
       if (this.relays.get(sessionId) === relay) this.relays.delete(sessionId);
     } });
     this.relays.set(sessionId, relay);

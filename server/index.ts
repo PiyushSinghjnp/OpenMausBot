@@ -7050,7 +7050,7 @@ async function startOrQueueDirectMessage(botId: string, threadId: string, text: 
       sendId,
       dataContext, fromApp: app?.fromApp, pointedRefs: app?.pointed, mentions,
       reason: decision.reason,
-      prompt: (app?.context ?? "") + personPrompt(threadId, sender, promptWithReply(promptWithDataContext(text, dataContext), replyTo, userNameFor(threadId))),
+      prompt: (app?.context ?? "") + personPrompt(threadId, sender, promptWithReply(promptWithDataContext(text, dataContext), replyTo, userNameFor(threadId), via === "call" ? callId : undefined)),
       sender,
       trigger,
       via,
@@ -7143,7 +7143,7 @@ async function acceptDirectSend(
       const typedStop = await stopOnTypedCommand({ botId, threadId, text, trigger, personPresent, fromApp: Boolean(app), busy: currentAtStart.busy === true, row: { replyToId: replyTo?.id, sendId, sender, ...spokenLineFields(via, callId) }, by: { ...(sender?.id ? { person: sender.id } : {}), admin: admin === true } });
       if (typedStop) return typedStop;
       if (currentAtStart.busy) {
-        const personsOwn = personPresent && !app && (trigger.kind === "user" || trigger.kind === "owner"), queuedPrompt = (app?.context ?? "") + personPrompt(threadId, sender, promptWithReply(promptWithDataContext(text, dataContext), replyTo, userNameFor(threadId))); if (runOwners.arrival(threadId, sender, personPresent && Boolean(sender?.id)) === "queue") { const queued = queueSteeredMessage(currentAtStart.id, threadId, text, { replyToId: replyTo?.id, sendId, dataContext, fromApp: app?.fromApp, pointedRefs: app?.pointed, mentions, prompt: queuedPrompt, sender, trigger, via, callId, first: personPresent && Boolean(sender?.id) }); return { ok: true as const, queued: true as const, threadId, queueId: queued.id, at: queued.queuedAt }; }
+        const personsOwn = personPresent && !app && (trigger.kind === "user" || trigger.kind === "owner"), queuedPrompt = (app?.context ?? "") + personPrompt(threadId, sender, promptWithReply(promptWithDataContext(text, dataContext), replyTo, userNameFor(threadId), via === "call" ? callId : undefined)); if (runOwners.arrival(threadId, sender, personPresent && Boolean(sender?.id)) === "queue") { const queued = queueSteeredMessage(currentAtStart.id, threadId, text, { replyToId: replyTo?.id, sendId, dataContext, fromApp: app?.fromApp, pointedRefs: app?.pointed, mentions, prompt: queuedPrompt, sender, trigger, via, callId, first: personPresent && Boolean(sender?.id) }); return { ok: true as const, queued: true as const, threadId, queueId: queued.id, at: queued.queuedAt }; }
         const instance = runningTurnInstance(currentAtStart, threadId);
         let steered: SteerOutcome = "refused";
         const steerInput = extractTurnImages(text);
@@ -7159,7 +7159,7 @@ async function acceptDirectSend(
         // A chosen wait (queue, or restart's Stop) is never cut short by person-first.
         const chose = busyAdmission.action === "queue" ? busyAdmission.chose : undefined;
         if (busyAdmission.action === "steer" && instance?.adapter.steer) {
-          const prompt = withAttachmentContents((app?.context ?? "") + personPrompt(threadId, sender, promptWithReply(promptWithDataContext(steerInput.text, dataContext), replyTo, userNameFor(threadId))), !supportsWorkspaceFiles(instance.driverKind) || guestDrivenTurns.has(threadId));
+          const prompt = withAttachmentContents((app?.context ?? "") + personPrompt(threadId, sender, promptWithReply(promptWithDataContext(steerInput.text, dataContext), replyTo, userNameFor(threadId), via === "call" ? callId : undefined)), !supportsWorkspaceFiles(instance.driverKind) || guestDrivenTurns.has(threadId));
           steered = await (steerInput.images.length > 0
             ? instance.adapter.steer(threadId, prompt, steerInput.images)
             : instance.adapter.steer(threadId, prompt))
@@ -7697,6 +7697,7 @@ async function beginTurn(
         skillAuthoring ? expandLearnTurnText(setupText) : setupText,
         opts?.replyTo,
         userNameFor(threadId),
+        opts?.via === "call" ? opts.callId : undefined,
       ), personLine ? activeMessages : [], skipTranscript, userNameFor(threadId)), lineLabels(threadId));
       const replay = usesNativeImageInput
         ? extractReplayImages(selection.inline, turnImages, {}, turnVideos)
@@ -8456,6 +8457,7 @@ async function beginTurn(
         role: "bot",
         kind: "activity",
         turnSucceeded: false,
+        ...(userMessage.via === "call" && userMessage.replyToId && userMessage.sendId?.startsWith("voice-") ? { requestMessageId: userMessage.id } : {}),
         tool: failedTurnTool(message, { ...(e instanceof PlaceUnavailableError ? { place: e.row } : e instanceof TurnUsageLimitRefusedError ? { limitResetsAt: e.resetsAt } : e instanceof TurnAuthenticationRefusedError ? { setup: true } : {}), text: startFailureText(e) }),
       });
       const personTurn = opts?.automationSource === undefined && !opts?.commsDepth && !opts?.cardContinuation; if (personTurn && refusedFlags && !opts?.coordination && !directRequestOwners.get(threadId)?.stopped) continueAfterLimit.turnStopped(bot.id, threadId, refusedFlags); const told = personTurn && takeoverScope === "signed-out" ? limitTakeover.tell(bot, bot.modelSelection, { scope: "signed-out" }) : null; // a limit or a sign-out is heard once a stretch, not once a turn
@@ -12262,11 +12264,15 @@ function liveCallTitle(botId: string, threadId: string, excerpt: string): Promis
 const liveWiring = liveSessionWiring({ codex: () => localLiveCodex(cfg, DESKTOP_MANAGED && !CLOUD_HOME && !HOSTED_WORKSPACE), bot: liveBotFor, history: liveHistoryFor, cloudHome: Boolean(CLOUD_HOME), othersOnLoopback: adminActivityRecording, saveAgent: (agent) => { saveConfig({ live: agent }); Object.assign(cfg, loadConfig()); }, language: appLanguage, fishAgentLanguage: () => cfg.live?.fishAgentLanguage, historyLimits: () => cfg.live });
 const liveCalls = new LiveCallController({
   store,
-  send: async ({ auth, botId, threadId, text, callId }) => {
+  send: async ({ auth, botId, threadId, text, callId, sourceMessageId }) => {
     if (!liveSignedIn(auth)) throw new LiveCallSignedOutError();
+    const source = sourceMessageId ? store.activePath(threadId).find((row) => row.id === sourceMessageId && row.role === "user" && row.voiceTurn?.callId === callId) : undefined;
+    if (sourceMessageId && !source) throw new Error("The voice request is no longer in this conversation.");
+    const runningRequest = directRequestOwners.get(threadId)?.messageId;
     const receipt = await acceptDirectSend({
-      botId, threadId, text,
-      sendId: phones.sendIdFor(auth),
+      botId, threadId, text: source ? "Work on the linked voice request." : text,
+      sendId: source ? `voice-${callId}-${source.id}` : phones.sendIdFor(auth),
+      ...(source ? { replyTo: source } : {}),
       sender: messageSender(auth),
       trigger: usageTriggerFor(auth),
       via: "call",
@@ -12274,8 +12280,19 @@ const liveCalls = new LiveCallController({
       personPresent: true, admin: runActor(auth).admin,
     });
     if ("queued" in receipt) return { kind: "queued", queueId: receipt.queueId };
-    return { kind: receipt.steered ? "steered" : "started", messageId: receipt.message.id };
+    return { kind: receipt.steered ? "steered" : "started", messageId: receipt.message.id, ...(source && receipt.steered && runningRequest ? { requestMessageId: runningRequest } : {}) };
   },
+  recordVoice: ({ auth, botId, threadId, callId, segmentId, role, text }) => {
+    const bot = store.bot(botId);
+    if (!bot || !liveSignedIn(auth) || !store.taskByThread(botId, threadId)) return undefined;
+    const row = store.appendMessage(threadId, {
+      role, kind: "text", text, voiceTurn: { callId, segmentId },
+      ...(role === "user" ? { via: "call" as const, callId, sender: messageSender(auth) } : {}),
+    });
+    markTaskContextExternallyUpdated(bot, threadId);
+    return row.id;
+  },
+  recentVoiceHistory: liveHistoryFor,
   respond: async (input) => {
     const result = await respondToCard({ ...input, via: "call" });
     if (result.ok) return { ok: true };

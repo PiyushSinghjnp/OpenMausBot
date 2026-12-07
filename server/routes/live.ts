@@ -11,14 +11,14 @@ import { RELAY_POLL_MS } from "../live-fish.ts";
 import { PASS, type RouteContext, type RouteHandler } from "./table.ts";
 
 export interface LiveRouteDeps {
-  calls: Pick<LiveCallController, "start" | "end" | "current" | "deviceRevoked"> & Partial<Pick<LiveCallController, "codexRefusal">>;
+  calls: Pick<LiveCallController, "start" | "end" | "current" | "deviceRevoked"> & Partial<Pick<LiveCallController, "codexRefusal" | "endAuthorized" | "relayAuthorized" | "renewGemini">>;
   /** The companion unpaired this phone: its closed-app alerts end too. */
   deviceRevoked?: (device: string) => void;
   resolveTarget(botId: string, threadId: string | undefined): { botId: string; botName: string; threadId: string } | null;
   settings(): LiveSettings;
   saveSettings(patch: { provider?: LiveProvider; azureEndpoint?: string; azureDeployment?: string; customEndpoint?: string; customModel?: string; voice?: string; geminiVoice?: string; geminiModel?: string; readTypedReplies?: boolean; freeTalk?: boolean; idleMinutes?: number; standby?: boolean; standbyIdleSeconds?: number; historyMessages?: number; historyMessageChars?: number; historyTotalChars?: number }): Promise<LiveSettings>;
   /** A running relayed (Fish Audio, Gemini or ElevenLabs) call's relay, only for the token its start answered with. */
-  fishRelay(sessionId: string, token: string): { receive(events: LiveFishRelayEvent[], from?: number): void; poll(waitMs: number): Promise<{ commands: LiveFishRelayCommand[]; closed: boolean }> } | null;
+  fishRelay(sessionId: string, token: string): { receive(events: LiveFishRelayEvent[], from?: number): void | boolean; poll(waitMs: number, ack?: number): Promise<{ commands: LiveFishRelayCommand[]; closed: boolean; first?: number }> } | null;
 }
 
 const id = z.string().regex(/^[\w-]{1,120}$/);
@@ -32,14 +32,18 @@ const sessionBody = z.object({
   relays: z.array(z.enum(["gemini"])).max(4).optional(),
   // The client can run a Gemini call that only hears and speaks the bot's replies with the read-aloud voice.
   verbatim: z.literal(true).optional(),
+  nativeGemini: z.literal(true).optional(),
 }).strict();
 const endBody = z.object({ callId: z.string().min(1).max(120) }).strict();
 const relayMs = z.number().finite().min(0).max(86_400_000);
+const segmentId = z.string().regex(/^[\w.:-]{1,80}$/);
 const relayEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("connected") }).strict(),
-  z.object({ type: z.literal("heard"), text: z.string().min(1).max(2_000), startMs: relayMs, endMs: relayMs }).strict(),
+  z.object({ type: z.literal("heard"), text: z.string().min(1).max(2_000), startMs: relayMs, endMs: relayMs, segmentId: segmentId.optional() }).strict(),
+  z.object({ type: z.literal("voiceOutput"), segmentId, text: z.string().min(1).max(2_000) }).strict(),
   z.object({ type: z.literal("spoke"), startMs: relayMs, endMs: relayMs }).strict(),
-  z.object({ type: z.literal("delegate"), id: z.string().regex(/^[\w.:-]{1,120}$/), atMs: relayMs }).strict(),
+  z.object({ type: z.literal("delegate"), id: z.string().regex(/^[\w.:-]{1,120}$/), atMs: relayMs, segmentId: segmentId.optional() }).strict(),
+  z.object({ type: z.literal("voiceQuery"), id: z.string().regex(/^[\w.:-]{1,120}$/), query: z.enum(["status", "recent"]) }).strict(),
   z.object({ type: z.literal("ended"), reason: z.string().regex(/^[a-z_]{0,40}$/) }).strict(),
   z.object({ type: z.literal("error"), code: z.string().regex(/^[\w.-]{1,40}$/) }).strict(),
 ]);
@@ -48,6 +52,8 @@ const relayBody = z.object({
   token: z.string().min(1).max(200),
   events: z.array(relayEvent).max(20).optional(),
   from: z.number().int().min(0).max(1_000_000).optional(),
+  ack: z.number().int().min(0).max(1_000_000).optional(),
+  renew: z.literal(true).optional(),
   wait: z.boolean().optional(),
 }).strict();
 // Strict, so `key` is refused rather than ignored: the key is saved only through the credential store or PUT /api/config.
@@ -103,7 +109,9 @@ export function createLiveRoutes(deps: LiveRouteDeps): RouteHandler {
       try {
         const device = companionDevice(req);
         const started = await deps.calls.start({ auth, ...(device ? { device } : {}), ...target, client: parsed.data.client, ...(parsed.data.sdp ? { sdp: parsed.data.sdp } : {}),
-          ...(parsed.data.relays ? { relays: parsed.data.relays } : {}), ...(parsed.data.verbatim ? { verbatim: true } : {}) });
+          ...(parsed.data.relays ? { relays: parsed.data.relays } : {}), ...(parsed.data.verbatim ? { verbatim: true } : {}),
+          ...(parsed.data.nativeGemini ? { nativeGemini: true } : {}) });
+        res.setHeader("Cache-Control", "no-store");
         return json(res, 201, { call: started.call, transport: started.fish ?? started.gemini ?? started.elevenlabs ?? { type: "webrtc", sdp: started.sdp } });
       } catch (error) {
         if (error instanceof LiveCallBusyError) return json(res, 409, { error: error.message, activeCall: error.call });
@@ -117,6 +125,7 @@ export function createLiveRoutes(deps: LiveRouteDeps): RouteHandler {
     if (method === "POST" && path === "/api/live/call/end") {
       const parsed = endBody.safeParse(await bodyOf(req, readBody));
       if (!parsed.success) return json(res, 400, { error: "The request was not valid." });
+      if (deps.calls.endAuthorized?.(parsed.data.callId, auth, companionDevice(req)) === false) return json(res, 404, { error: "That call is not running." });
       const call = await deps.calls.end(parsed.data.callId);
       return call ? json(res, 200, { call }) : json(res, 404, { error: "That call is not running." });
     }
@@ -126,10 +135,31 @@ export function createLiveRoutes(deps: LiveRouteDeps): RouteHandler {
     if (method === "POST" && path === "/api/live/relay") {
       const parsed = relayBody.safeParse(await bodyOf(req, readBody));
       if (!parsed.success) return json(res, 400, { error: "The call update was not valid." });
+      if (parsed.data.renew && (parsed.data.events || parsed.data.from !== undefined || parsed.data.wait)) {
+        return json(res, 400, { error: "The call update was not valid." });
+      }
+      if (deps.calls.relayAuthorized && !deps.calls.relayAuthorized(parsed.data.sessionId, auth, companionDevice(req))) {
+        return json(res, 404, { error: "That call is not running." });
+      }
       const relay = deps.fishRelay(parsed.data.sessionId, parsed.data.token);
       if (!relay) return json(res, 404, { error: "That call is not running." });
-      if (parsed.data.events?.length) relay.receive(parsed.data.events, parsed.data.from);
-      return json(res, 200, await relay.poll(parsed.data.wait && !parsed.data.events?.length ? RELAY_POLL_MS : 0));
+      res.setHeader("Cache-Control", "no-store");
+      if (parsed.data.renew) {
+        try {
+          const session = await deps.calls.renewGemini?.(parsed.data.sessionId);
+          if (!session) return json(res, 409, { error: "This call can no longer reconnect. Start a new Live call." });
+          return json(res, 200, { session });
+        } catch (error) {
+          if (error instanceof LiveSessionError) return json(res, error.status, { error: error.message });
+          throw error;
+        }
+      }
+      if (parsed.data.events?.length && relay.receive(parsed.data.events, parsed.data.from) === false) {
+        return json(res, 409, { error: "The call update is out of order or exceeded its limit." });
+      }
+      const waitMs = parsed.data.wait && !parsed.data.events?.length ? RELAY_POLL_MS : 0;
+      const result = parsed.data.ack === undefined ? await relay.poll(waitMs) : await relay.poll(waitMs, parsed.data.ack);
+      return json(res, 200, result);
     }
 
     if (method === "POST" && path === "/api/live/device-revoked") {

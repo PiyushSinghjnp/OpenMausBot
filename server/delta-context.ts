@@ -25,15 +25,18 @@ export function voiceNoteTexts(m: Pick<Message, "attachments">): string[] {
  * onto the attachment changed no replay. A room post (`peerPost`, stamped on every post_to_room append) or a webhook
  * post (`webhookPost`) never had its note folded in — the note is usually the caption itself — so those keep their
  * post text alone. */
-export function contextText(m: Pick<Message, "text" | "attachments" | "peerPost" | "webhookPost">): string {
+export function contextText(m: Pick<Message, "text" | "attachments" | "peerPost" | "webhookPost" | "voiceTurn"> & Partial<Pick<Message, "role">>): string {
   const spoken = m.peerPost !== undefined || m.webhookPost ? [] : voiceNoteTexts(m);
   const text = withoutCitationMarkers(m.text ?? "");
+  if (m.voiceTurn && text) {
+    return `${m.role === "bot" ? "[Gemini voice in Live call. Conversation only, no tool execution.]" : "[Caller speaking in Live call.]"}\n${text}`;
+  }
   return spoken.length ? [text.trim(), ...spoken].filter(Boolean).join("\n\n") : text;
 }
 
 /** A Live call's row (kind "call") and an engine's own compaction marker (kind "compaction", engineCompaction) are
  * records for people, never context. */
-export function isContextMessage(m: Pick<Message, "kind" | "text" | "digest" | "engineCompaction" | "roomRequest" | "attachments" | "peerPost" | "webhookPost">): boolean {
+export function isContextMessage(m: Pick<Message, "kind" | "text" | "digest" | "engineCompaction" | "roomRequest" | "attachments" | "peerPost" | "webhookPost" | "voiceTurn"> & Partial<Pick<Message, "role">>): boolean {
   return Boolean(((m.kind === "text" || m.kind === "widget" || m.kind === "app") && contextText(m)) || (m.kind === "digest" && m.digest) || (m.kind === "compaction" && !m.engineCompaction) || m.roomRequest?.phase === "result");
 }
 

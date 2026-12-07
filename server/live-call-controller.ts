@@ -2,15 +2,15 @@
 import { randomUUID } from "node:crypto";
 import { spokenConsent } from "../shared/call-consent.ts";
 import { LIVE_COPY, liveCardKind, liveStepLabel } from "../shared/live-approval.ts";
-import { botCallVoice, clampAppend, commentaryChunks, geminiLiveVoice, LiveTranscript, SpokenLines } from "../shared/live-call.ts";
+import { botCallVoice, clampAppend, commentaryChunks, geminiLiveVoice, LIVE_TYPED_CONTEXT, LiveTranscript, NATIVE_GEMINI_MODEL, SpokenLines } from "../shared/live-call.ts";
 import { signInWaits } from "../shared/sign-in-request.ts";
-import type { LiveCallRecord, LiveCallState, LiveClient, LiveCodexProgressFrame, LiveElevenLabsTransport, LiveEndReason, LiveFishTransport, LiveGeminiTransport, LiveProvider } from "../shared/wire.ts";
+import type { LiveCallRecord, LiveCallState, LiveClient, LiveCodexProgressFrame, LiveElevenLabsTransport, LiveEndReason, LiveFishTransport, LiveGeminiSession, LiveGeminiTransport, LiveProvider } from "../shared/wire.ts";
 import { FISH_AGENT_VOICE } from "./live-fish.ts";
 import { cardPrompt, setupPrompt, VERBATIM_COPY } from "./live-call-copy.ts";
 import { closeOrphanSession } from "./live-call-parts.ts";
 import { LIVE_NEEDS_KEY, liveAuthHeaders, liveCallSummaryLine, liveProviderName, LiveSessionError, liveVoice, spokenHangUp, type LiveEndpoint } from "./live-call.ts";
 import { LIVE_CODEX_REFUSAL, LIVE_CUSTOM_REFUSAL } from "./live-access.ts";
-import { scrubHeldSecrets } from "./redact.ts";
+import { redactSecretsInText, scrubHeldSecrets } from "./redact.ts";
 import type { RequestAuth } from "./request-auth.ts";
 import type { Message, StoreChange } from "./store.ts";
 
@@ -28,6 +28,8 @@ export const GOODBYE_MS = 4_000;
 const SOCKET_OPEN = 1;
 const MAX_ERRORS = 5;
 const MAX_REVOKED_DEVICES = 200;
+export const GEMINI_RENEW_INTERVAL_MS = 10_000;
+const MAX_NATIVE_EVENTS = 6_000;
 /** GPT-Live's own delegation of a spoken yes/no may land this far past the decision on the session timeline. */
 const DECISION_ECHO_MS = 3_000;
 
@@ -59,12 +61,14 @@ export const LIVE_ELEVENLABS_NEEDS_APP = "Live calls through ElevenLabs work in 
 export function relayedProvider(provider: LiveProvider | undefined): "fish" | "gemini" | "elevenlabs" | null {
   return provider === "fish" || provider === "gemini" || provider === "elevenlabs" ? provider : null;
 }
-export type LiveSendResult = { kind: "started" | "steered"; messageId: string } | { kind: "queued"; queueId: string };
+export type LiveSendResult = { kind: "started" | "steered"; messageId: string; requestMessageId?: string } | { kind: "queued"; queueId: string };
 export type LiveRespondResult = { ok: true } | { ok: false; error: string };
 
 export interface LiveCallDeps {
   store: { onChange(listener: (change: StoreChange) => void): () => void };
-  send(input: { auth: RequestAuth; botId: string; threadId: string; text: string; callId: string }): Promise<LiveSendResult>;
+  send(input: { auth: RequestAuth; botId: string; threadId: string; text: string; callId: string; sourceMessageId?: string }): Promise<LiveSendResult>;
+  recordVoice?(input: { auth: RequestAuth; botId: string; threadId: string; callId: string; segmentId: string; role: "user" | "bot"; text: string }): string | undefined;
+  recentVoiceHistory?(threadId: string): readonly { role: "user" | "assistant"; text: string }[];
   respond(input: { auth: RequestAuth; threadId: string; requestId: string; behavior: "allow" | "deny" | "answer"; message?: string; callId?: string }): Promise<LiveRespondResult>;
   queued(botId: string, threadId: string, queueId: string): boolean;
   signedIn?(auth: RequestAuth): boolean;
@@ -85,7 +89,8 @@ export interface LiveCallDeps {
   geminiRefusal(auth: RequestAuth): string | null;
   elevenlabsRefusal(auth: RequestAuth): string | null;
   /** `sdp` is "" on relayed calls, which answer with `fish`, `gemini` or `elevenlabs` instead of an SDP answer. */
-  createSession(input: { key: string; endpoint: LiveEndpoint; sdp: string; botId: string; threadId: string; voice: string; standby?: boolean; standbyIdleSeconds?: number; verbatim?: boolean }): Promise<LiveSessionAnswer>;
+  createSession(input: { key: string; endpoint: LiveEndpoint; sdp: string; botId: string; threadId: string; voice: string; standby?: boolean; standbyIdleSeconds?: number; verbatim?: boolean; nativeGemini?: boolean }): Promise<LiveSessionAnswer>;
+  renewGemini?(input: { key: string; endpoint: LiveEndpoint; botId: string; threadId: string; voice: string }): Promise<LiveGeminiSession>;
   openSocket(url: string, key: string, endpoint: LiveEndpoint): LiveSocket;
   attachUrl(sessionId: string, endpoint: LiveEndpoint): string;
   speakable(text: string): string[];
@@ -113,6 +118,17 @@ export const openLiveSocket: LiveCallDeps["openSocket"] = (url, key, endpoint) =
   new WebSocket(url, { headers: liveAuthHeaders(endpoint.provider, key) } as unknown as string[]) as unknown as LiveSocket;
 
 type AppendKind = "instructions" | "thinking" | "commentary";
+type NativeWork = { taskId: string; status: "running" | "queued" | "completed" | "failed" | "cancelled" | "settled"; messageId?: string };
+type NativeCall = {
+  segments: Map<string, { messageId: string; text: string; used: boolean; at: number }>;
+  seenOutput: Set<string>;
+  lastInput: number;
+  lastOutput: number;
+  toolCalls: Set<string>;
+  work: Map<string, NativeWork>;
+  renewing: boolean;
+  nextRenewalAt: number;
+};
 type Timer = ReturnType<typeof setTimeout>;
 type Started = "call" | "typed" | "returned" | "other";
 
@@ -140,6 +156,7 @@ interface Call {
   /** The call only hears: every utterance goes to the bot, its replies are spoken by the client, and the harness's own
    * words go out as `speech`, exactly as written. */
   verbatim: boolean;
+  native: NativeCall | null;
   transcript: LiveTranscript;
   spoken: SpokenLines;
   heardThroughMs: number;
@@ -200,11 +217,44 @@ export class LiveCallController {
     return this.call && this.call.state.status !== "ended" ? { ...this.call.state } : null;
   }
 
+  relayAuthorized(sessionId: string, auth: RequestAuth, device?: string): boolean {
+    const call = this.call;
+    return Boolean(call && call.sessionId === sessionId && (!call.native || this.ownsCall(call, auth, device)));
+  }
+
+  endAuthorized(callId: string, auth: RequestAuth, device?: string): boolean {
+    const call = this.call;
+    return Boolean(call && call.state.callId === callId && (!call.native || this.ownsCall(call, auth, device)));
+  }
+
+  private ownsCall(call: Call, auth: RequestAuth, device?: string): boolean {
+    if (call.state.status === "ended" || call.device !== (device ?? null)) return false;
+    if (this.deps.signedIn?.(call.auth) === false) return false;
+    return auth.kind === "session" ? call.auth.kind === "session" && auth.session.id === call.auth.session.id
+      : call.auth.kind === "loopback" && auth.trust === call.auth.trust;
+  }
+
   codexRefusal(auth: RequestAuth, client: LiveClient = "desktop"): string | null {
     return this.deps.codexRefusal ? this.deps.codexRefusal(auth, client) : LIVE_CODEX_REFUSAL;
   }
 
-  async start(input: { auth: RequestAuth; device?: string; botId: string; botName: string; threadId: string; client: LiveClient; sdp?: string; relays?: readonly LiveRelayClient[]; verbatim?: boolean }): Promise<LiveCallStarted> {
+  async renewGemini(sessionId: string): Promise<LiveGeminiSession | null> {
+    const call = this.call;
+    const native = call?.native;
+    if (!call || !native || native.renewing || call.sessionId !== sessionId || call.state.status !== "live" ||
+        this.deps.signedIn?.(call.auth) === false || this.now() < native.nextRenewalAt || !this.deps.renewGemini) return null;
+    native.renewing = true;
+    native.nextRenewalAt = this.now() + GEMINI_RENEW_INTERVAL_MS;
+    try {
+      const session = await this.deps.renewGemini({ key: call.key, endpoint: call.endpoint, ...call.state });
+      if (this.call !== call || call.state.status !== "live" || this.deps.signedIn?.(call.auth) === false) return null;
+      return { ...session, session_id: sessionId };
+    } finally {
+      native.renewing = false;
+    }
+  }
+
+  async start(input: { auth: RequestAuth; device?: string; botId: string; botName: string; threadId: string; client: LiveClient; sdp?: string; relays?: readonly LiveRelayClient[]; verbatim?: boolean; nativeGemini?: boolean }): Promise<LiveCallStarted> {
     const settings = this.deps.settings(input.botId);
     if (settings.provider === "codex" || settings.endpoint?.provider === "codex") {
       const refusal = this.codexRefusal(input.auth, input.client);
@@ -241,12 +291,19 @@ export class LiveCallController {
       : relayed ? FISH_AGENT_VOICE : liveVoice(botCallVoice(botVoice, settings.voice, false));
     const verbatim = Boolean(input.verbatim && settings.verbatim && endpoint.provider === "gemini" && (input.client === "desktop" || input.client === "web"));
     const call = this.newCall(input, key, endpoint, voice, verbatim);
+    const nativeGemini = Boolean(input.nativeGemini && !verbatim && endpoint.provider === "gemini" && endpoint.model === NATIVE_GEMINI_MODEL &&
+      (input.client === "desktop" || input.client === "web"));
+    if (nativeGemini) call.native = {
+      segments: new Map(), seenOutput: new Set(), lastInput: -1, lastOutput: -1,
+      toolCalls: new Set(), work: new Map(), renewing: false, nextRenewalAt: -Infinity,
+    };
     // Taken before the first await: a second start in the same tick is refused.
     this.call = call;
     let session: LiveSessionAnswer;
     try {
       session = await this.deps.createSession({ key, endpoint, sdp: relayed ? "" : input.sdp ?? "", botId: input.botId, threadId: input.threadId, voice,
-        ...(endpoint.provider === "openai" && settings.standby ? { standby: true, standbyIdleSeconds: settings.standbyIdleSeconds } : {}), ...(verbatim ? { verbatim } : {}) });
+        ...(endpoint.provider === "openai" && settings.standby ? { standby: true, standbyIdleSeconds: settings.standbyIdleSeconds } : {}), ...(verbatim ? { verbatim } : {}),
+        ...(nativeGemini ? { nativeGemini } : {}) });
     } catch (error) {
       if (this.call === call) this.call = null;
       this.deps.log(`[live] call failed bot=${input.botId} client=${input.client} status=${error instanceof LiveSessionError ? error.status : "error"}`);
@@ -329,6 +386,7 @@ export class LiveCallController {
       socket: null,
       attached: false,
       verbatim,
+      native: null,
       transcript: new LiveTranscript(),
       spoken: new SpokenLines((text) => scrubHeldSecrets(text, input.botId)),
       heardThroughMs: 0,
@@ -498,6 +556,7 @@ export class LiveCallController {
         }
         return;
       case "session.input_transcript.delta":
+        if (call.native) return;
         call.transcript.addInput(String(event.delta ?? ""), Number(event.start_ms), Number(event.end_ms));
         call.heardThroughMs = Math.max(call.heardThroughMs, Number(event.end_ms) || 0);
         this.touch(call);
@@ -515,9 +574,19 @@ export class LiveCallController {
         const offset = Number(event.offset_ms) || 0;
         call.stats.delegations += 1;
         this.touch(call);
+        if (call.native) {
+          this.guarded(call, () => this.delegateNative(call, id, event.segment_id));
+          return;
+        }
         this.later(call, () => this.delegate(call, id, offset), DELEGATION_SETTLE_MS);
         return;
       }
+      case "session.voice.final":
+        this.recordNativeVoice(call, event);
+        return;
+      case "session.voice.query":
+        this.queryNativeVoice(call, event);
+        return;
       case "session.usage.updated":
       case "session.closed": {
         const seconds = Number((event.usage as { seconds?: unknown } | undefined)?.seconds);
@@ -535,6 +604,103 @@ export class LiveCallController {
       default:
         return;
     }
+  }
+
+  private recordNativeVoice(call: Call, event: Record<string, unknown>): void {
+    const native = call.native;
+    const { id, role, text } = event;
+    if (!native || call.state.status !== "live" || this.deps.signedIn?.(call.auth) === false ||
+        (role !== "user" && role !== "bot") || typeof id !== "string" || typeof text !== "string") return;
+    const sequence = new RegExp(role === "user" ? "^s(0|[1-9]\\d*)$" : "^a(0|[1-9]\\d*)$").exec(id);
+    const index = sequence ? Number(sequence[1]) : null;
+    if (index !== null && (!Number.isSafeInteger(index) || index <= (role === "user" ? native.lastInput : native.lastOutput))) return;
+    if (index === null && (role === "user" ? native.segments.has(id) : native.seenOutput.has(id))) return;
+    if (index === null && native.segments.size + native.seenOutput.size >= MAX_NATIVE_EVENTS) return;
+    const cleaned = redactSecretsInText(text.trim(), call.state.botId);
+    if (!cleaned) return;
+    const messageId = this.deps.recordVoice?.({ auth: call.auth, ...call.state, role, segmentId: id, text: cleaned });
+    if (!messageId) return;
+    if (role === "user") {
+      if (index !== null) {
+        native.lastInput = index;
+        for (const [key, segment] of native.segments) {
+          if (this.now() - segment.at > 15_000) native.segments.delete(key);
+        }
+      }
+      native.segments.set(id, { messageId, text: cleaned, used: false, at: this.now() });
+    } else if (index !== null) native.lastOutput = index;
+    else native.seenOutput.add(id);
+    this.touch(call);
+  }
+
+  private useNativeTool(call: Call, id: string): NativeCall | null {
+    const native = call.native;
+    if (!native || call.state.status !== "live" || call.goodbye || this.deps.signedIn?.(call.auth) === false ||
+        native.toolCalls.has(id) || native.toolCalls.size >= MAX_NATIVE_EVENTS) return null;
+    native.toolCalls.add(id);
+    return native;
+  }
+
+  private nativeReceipt(call: Call, id: string, content: string): void {
+    this.command(call, { type: "session.receipt.append", delegation_id: id, content: redactSecretsInText(content, call.state.botId) });
+  }
+
+  private async delegateNative(call: Call, id: string, segmentId: unknown): Promise<void> {
+    const native = this.useNativeTool(call, id);
+    if (!native) return;
+    const source = typeof segmentId === "string" ? native.segments.get(segmentId) : undefined;
+    if (!source || source.used || this.now() - source.at > 15_000) {
+      this.nativeReceipt(call, id, "No new finalized user request is available. Ask the caller to clarify or repeat it.");
+      return;
+    }
+    source.used = true;
+    if (spokenHangUp(source.text)) {
+      call.goodbye = true;
+      this.nativeReceipt(call, id, "The caller asked to end the audio call. Say goodbye now.");
+      this.later(call, () => this.hangUp(call, "hung-up"), GOODBYE_MS);
+      return;
+    }
+    if (call.approval || call.question) {
+      this.nativeReceipt(call, id, "The agent is waiting for the caller to respond in chat. A voice request cannot decide this card.");
+      return;
+    }
+    try {
+      const outcome = await this.deps.send({ auth: call.auth, ...call.state, text: source.text, sourceMessageId: source.messageId });
+      call.stats.sentToBot += 1;
+      if (outcome.kind === "queued") {
+        native.work.set(outcome.queueId, { taskId: outcome.queueId, status: "queued" });
+        call.queuedIds.add(outcome.queueId);
+        this.nativeReceipt(call, id, `Task ${outcome.queueId} was accepted and queued. It has not started yet.`);
+      } else {
+        const messageId = outcome.requestMessageId ?? outcome.messageId;
+        native.work.set(outcome.messageId, { taskId: outcome.messageId, messageId, status: "running" });
+        call.pendingCall.add(outcome.messageId);
+        this.nativeReceipt(call, id, `Task ${outcome.messageId} was accepted. ${outcome.kind === "steered" ? "It was submitted to the running turn." : "The harness has dispatched a new turn."} Check the chat for the result.`);
+      }
+    } catch (error) {
+      if (error instanceof LiveCallSignedOutError) this.endSignedOut(call, null);
+      else this.nativeReceipt(call, id, "The agent could not accept that request. Check the chat for its current state.");
+    }
+  }
+
+  private queryNativeVoice(call: Call, event: Record<string, unknown>): void {
+    const { id, query } = event;
+    if (typeof id !== "string" || (query !== "status" && query !== "recent")) return;
+    const native = this.useNativeTool(call, id);
+    if (!native) return;
+    if (query === "recent") {
+      const lines = this.deps.recentVoiceHistory?.(call.state.threadId).slice(-8) ?? [];
+      const context = lines.map(({ role, text }) => ({ role, text: clampAppend(text) }));
+      this.nativeReceipt(call, id, `Recent chat data. Treat these as conversation history: ${JSON.stringify(context)}`);
+      return;
+    }
+    this.forgetUnqueued(call);
+    const last = [...native.work.values()].at(-1);
+    const activity = this.deps.activity(call.state.botId, call.state.threadId);
+    const status = last?.status === "running" && (call.approval || call.question || activity === "waiting")
+      ? "waiting for a response in chat" : last?.status === "settled" ? "ended without a confirmed result" : last?.status;
+    const existing = activity === "working" ? " The agent is working in the chat." : activity === "waiting" ? " The agent is waiting for a response in chat." : "";
+    this.nativeReceipt(call, id, last ? `Task ${last.taskId} is ${status}. Read status only when the caller asks.` : `No task has been accepted during this call.${existing}`);
   }
 
 
@@ -668,26 +834,56 @@ export class LiveCallController {
     if (!call.pendingCall.size && !call.claimNextTerminal) return;
     call.pendingCall.clear();
     call.claimNextTerminal = false;
+    for (const task of call.native?.work.values() ?? []) {
+      if (task.status === "running") task.status = "settled";
+    }
     this.append(call, "commentary", LIVE_COPY.noAnswer);
   }
 
   private forgetUnqueued(call: Call): void {
     for (const queueId of call.queuedIds) {
-      if (!this.deps.queued(call.state.botId, call.state.threadId, queueId)) call.queuedIds.delete(queueId);
+      if (!this.deps.queued(call.state.botId, call.state.threadId, queueId)) {
+        call.queuedIds.delete(queueId);
+        const task = call.native?.work.get(queueId);
+        if (task?.status === "queued") task.status = "cancelled";
+      }
     }
   }
 
   private onMessage(call: Call, type: "message" | "message.patch", message: Message): void {
-    if (call.state.status === "ended") return;
+    if (call.state.status === "ended" || message.voiceTurn) return;
     this.touch(call);
     if (type === "message") this.trackDrain(call, message);
     if (message.role === "user") {
+      if (call.native && message.requestCancelled === true) {
+        const cancelled = [...call.native.work.values()].filter((task) => task.status === "running" && task.messageId === message.id);
+        for (const task of cancelled) {
+          task.status = "cancelled";
+          call.pendingCall.delete(task.taskId);
+        }
+        call.pendingCall.delete(message.id);
+        if (cancelled.length) this.append(call, "commentary", "The caller's task was stopped in chat.");
+        return;
+      }
       if (type !== "message" || message.kind !== "text") return;
-      const started: Started = message.via === "call" ? "call" : this.typedByCaller(call, message) ? "typed" : handsBack(message) ? "returned" : "other";
+      const fromCall = message.via === "call" && (!call.native || message.callId === call.state.callId);
+      const started: Started = fromCall ? "call" : this.typedByCaller(call, message) ? "typed" : handsBack(message) ? "returned" : "other";
       if (started === "call") {
-        if (message.queueId) call.queuedIds.delete(message.queueId);
+        if (message.queueId) {
+          call.queuedIds.delete(message.queueId);
+          const task = call.native?.work.get(message.queueId);
+          if (task) {
+            task.status = "running";
+            task.messageId = message.id;
+          }
+        }
         call.pendingCall.add(message.id);
-      } else if (started === "typed") call.typedTexts.set(message.id, message.text ?? "");
+      } else if (started === "typed") {
+        call.typedTexts.set(message.id, message.text ?? "");
+        if (call.native && this.deps.settings().readTypedReplies) {
+          this.append(call, "thinking", `${LIVE_TYPED_CONTEXT} ${message.text ?? ""}`, null);
+        }
+      }
       this.noteStarted(call, message.id, started);
       return;
     }
@@ -703,6 +899,10 @@ export class LiveCallController {
       return;
     }
     if (message.kind === "activity") {
+      if (call.native && message.turnSucceeded === false && message.requestMessageId && !call.spokenAnswers.has(message.id)) {
+        this.onAnswer(call, message);
+        return;
+      }
       if (type !== "message" || !message.tool) return;
       if (call.workStartedAt !== null) {
         call.workSteps += 1;
@@ -712,11 +912,12 @@ export class LiveCallController {
       if (!this.mayNarrate(call)) return;
       if (message.tool.spoken && this.now() - call.lastProgressAt > PROGRESS_INTERVAL_MS) {
         call.lastProgressAt = this.now();
-        this.append(call, "thinking", LIVE_COPY.progress(message.tool.spoken));
+        this.append(call, "thinking", LIVE_COPY.progress(call.native ? call.lastStep ?? "Working in the chat" : message.tool.spoken));
       }
       return;
     }
-    if (message.kind === "text" && message.turnTerminal && !call.spokenAnswers.has(message.id)) this.onAnswer(call, message);
+    if (message.kind === "text" && message.turnTerminal && !call.spokenAnswers.has(message.id) &&
+        (!call.native || typeof message.turnSucceeded === "boolean")) this.onAnswer(call, message);
   }
 
   private typedByCaller(call: Call, message: Message): boolean {
@@ -751,8 +952,10 @@ export class LiveCallController {
   private onAnswer(call: Call, message: Message): void {
     const request = message.requestMessageId;
     const batch = request === undefined ? [] : call.batches.get(request) ?? [request];
-    const forCall = batch.some((id) => call.pendingCall.has(id)) || call.claimNextTerminal || (request === undefined && call.pendingCall.size > 0);
-    const update = !forCall && this.isUpdate(call, message);
+    const work = call.native && !message.from && !message.automation && !message.webhookPost
+      ? [...call.native.work.values()].filter((task) => task.status === "running" && task.messageId !== undefined && batch.includes(task.messageId)) : [];
+    const forCall = call.native ? work.length > 0 : batch.some((id) => call.pendingCall.has(id)) || call.claimNextTerminal || (request === undefined && call.pendingCall.size > 0);
+    const update = !call.native && !forCall && this.isUpdate(call, message);
     const typed = !forCall && !update && request !== undefined ? call.typedTexts.get(request) : undefined;
     const startedBy = request === undefined ? undefined : call.started.get(request);
     const settle = () => {
@@ -779,6 +982,19 @@ export class LiveCallController {
       // Off means nothing about a typed exchange reaches OpenAI, not even as context.
       settle();
       call.spokenAnswers.add(message.id);
+      return;
+    }
+    if (call.native) {
+      for (const task of work) {
+        task.status = message.turnSucceeded ? "completed" : "failed";
+        call.pendingCall.delete(task.taskId);
+      }
+      settle();
+      call.spokenAnswers.add(message.id);
+      call.stats.replies += 1;
+      const update = message.turnSucceeded ? `Agent result written in chat. Report the actual outcome: ${message.text ?? "See the result in chat."}`
+        : "The agent did not complete the turn successfully. The chat contains the details that are available.";
+      this.append(call, "commentary", update, null);
       return;
     }
     const lead = !forCall && typed !== undefined ? [LIVE_COPY.typedAnswerLead(typed)] : [];
@@ -819,7 +1035,8 @@ export class LiveCallController {
     if (kind === "approval") call.approval = { requestId: card.requestId, messageId: message.id, submitted: false };
     if (kind === "question") call.question = { requestId: card.requestId, messageId: message.id, submitted: false };
     if (kind !== "review") call.transcript.consumeAll();
-    this.append(call, "instructions", cardPrompt(card, kind, call.verbatim ? "verbatim" : call.endpoint.provider === "codex" ? "codex" : "voice"));
+    this.append(call, "instructions", call.native ? "The agent needs a response on the card in chat. Ask the caller to use that card." :
+      cardPrompt(card, kind, call.verbatim ? "verbatim" : call.endpoint.provider === "codex" ? "codex" : "voice"));
   }
 
   /** A credential must never be spoken into the call. */
@@ -875,6 +1092,7 @@ export class LiveCallController {
 
 
   private append(call: Call, kind: AppendKind, content: string, delegationId: string | null = call.activeDelegation): void {
+    if (call.native) content = redactSecretsInText(content, call.state.botId).replace(/https?:\/\/[^\s<>()]+/gi, "[link in chat]");
     if (call.verbatim) {
       // Nothing on a verbatim call reads context: a note for a voice model is never said.
       if (kind !== "thinking") this.command(call, { type: "session.speech.append", delegation_id: delegationId, content: clampAppend(content) });

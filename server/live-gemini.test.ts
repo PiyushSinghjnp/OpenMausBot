@@ -72,6 +72,32 @@ describe("a Gemini Live call's token", () => {
     expect(JSON.stringify(body)).not.toMatch(/Rigel|secret plans|my private question/);
   });
 
+  it("locks Gemini 4 native audio, barge-in and the asynchronous voice tools", async () => {
+    const fetchImpl = fakeGemini();
+    const endpoint = geminiLiveEndpoint({}, "gemini-4-live");
+    const session = await createGeminiLiveSession({ key: "fixture-key", endpoint, voice: "Puck", bot: { name: "Rigel" },
+      history: [{ role: "user", text: "We were talking about the Moon." }], cloudHome: false, nativeGemini: true, fetchImpl });
+    const body = JSON.parse(String(fetchImpl.mock.calls[0]![1]!.body));
+    expect(session.model).toBe("models/gemini-4-live");
+    expect(body.uses).toBe(1);
+    expect(body.bidiGenerateContentSetup).toMatchObject({
+      generationConfig: { responseModalities: ["AUDIO"] }, inputAudioTranscription: {}, outputAudioTranscription: {},
+      realtimeInputConfig: { activityHandling: "START_OF_ACTIVITY_INTERRUPTS", automaticActivityDetection: { disabled: false } },
+    });
+    expect(body.fieldMask.split(",")).toEqual(expect.arrayContaining(["realtimeInputConfig.activityHandling", "realtimeInputConfig.automaticActivityDetection", "tools"]));
+    expect(body.bidiGenerateContentSetup.tools[0].functionDeclarations).toMatchObject([
+      { name: "delegate", behavior: "NON_BLOCKING" }, { name: "get_task_status", behavior: "NON_BLOCKING" },
+      { name: "recent_messages", behavior: "NON_BLOCKING" },
+      { name: "set_narration_intent", behavior: "BLOCKING" },
+      { name: "save_narration_checkpoint", behavior: "NON_BLOCKING" },
+    ]);
+    expect(body.bidiGenerateContentSetup.generationConfig).not.toHaveProperty("maxOutputTokens");
+    expect(body.bidiGenerateContentSetup.contextWindowCompression).toEqual({ slidingWindow: {} });
+    expect(session.resume_expires_at).toBe(body.expireTime);
+    expect(body.bidiGenerateContentSetup.systemInstruction.parts[0].text).toContain("We were talking about the Moon.");
+    expect(JSON.stringify(session)).not.toContain("fixture-key");
+  });
+
   it("locks every field it sets, nested ones by their inner keys", () => {
     expect(geminiFieldMask(geminiLiveSetup("m", "hi", "Puck"))).toBe(
       "model,generationConfig.responseModalities,generationConfig.speechConfig,systemInstruction.parts,tools,inputAudioTranscription,outputAudioTranscription,contextWindowCompression.slidingWindow");
@@ -104,6 +130,7 @@ describe("a Gemini Live call's token", () => {
     const fetchImpl = fakeGemini(() => new Response("API key not valid: gemini-secret", { status: 400 }));
     await expect(create(fetchImpl)).rejects.toMatchObject({ status: 502, message: geminiErrorMessage(400) });
     await expect(create(fakeGemini(() => new Response("{}", { status: 403 })))).rejects.toMatchObject({ message: expect.stringContaining("rejected the API key") });
+    await expect(create(fakeGemini(() => new Response("{}", { status: 404 })))).rejects.toMatchObject({ status: 502, message: geminiErrorMessage(404) });
     await expect(create(fakeGemini(() => new Response("{}", { status: 429 })))).rejects.toMatchObject({ status: 429 });
   });
 

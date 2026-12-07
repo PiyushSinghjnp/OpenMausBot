@@ -39,10 +39,10 @@ function fakeRelay() {
   return { request, posted, answer, events };
 }
 
-async function joined(relay = fakeRelay(), clock = { now: 1_000 }) {
+async function joined(relay = fakeRelay(), clock = { now: 1_000 }, native = false) {
   let session: FakeSession | null = null;
   const hooks = { request: relay.request as never, connected: vi.fn(), heard: vi.fn(), said: vi.fn(), ended: vi.fn(), now: () => clock.now };
-  const call = new FishCall(transport, hooks, async (options) => (session = new FakeSession(options)));
+  const call = new FishCall({ ...transport, ...(native ? { native: true } : {}) }, hooks, async (options) => (session = new FakeSession(options)));
   await call.start();
   return { call, session: session!, hooks, relay, clock };
 }
@@ -56,6 +56,52 @@ describe("a Fish Audio call's relay", () => {
     const { session } = await joined();
     expect(session.options.sessionToken).toBe(transport.session);
     expect(Object.keys(session.options.clientTools)).toEqual(["delegate"]);
+  });
+
+  it("reports ongoing native speech during a 25-minute turn, and stops reporting when audio stops", async () => {
+    const { call, clock, relay, session } = await joined(fakeRelay(), { now: 1_000 }, true);
+    try {
+      session.on.onConnect({ sessionId: "sess_1" });
+      session.on.onModeChange("speaking");
+      for (let i = 0; i < 100; i++) {
+        clock.now += 15_000;
+        session.on.onAgentAudioChunk?.();
+        await flush();
+      }
+      const reports = () => relay.events().filter(({ type }) => type === "spoke");
+      expect(reports()).toHaveLength(101);
+      expect(reports()[0]).toEqual({ type: "spoke", startMs: 0, endMs: 0 });
+      expect(reports().at(-1)).toEqual({ type: "spoke", startMs: 1_485_000, endMs: 1_500_000 });
+      clock.now += 1_000;
+      session.on.onModeChange("listening");
+      await flush();
+      expect(reports().at(-1)).toEqual({ type: "spoke", startMs: 1_500_000, endMs: 1_501_000 });
+      clock.now += 5 * 60_000;
+      await flush();
+      expect(reports()).toHaveLength(102);
+    } finally {
+      call.close();
+      relay.answer([], true);
+    }
+  });
+
+  it("R05 cancels pending relay retries on native hang-up", async () => {
+    vi.useFakeTimers();
+    const request = vi.fn(async () => { throw new Error("relay fixture offline"); });
+    const ended = vi.fn();
+    const call = new FishCall({ ...transport, native: true }, { request, ended, connected() {}, heard() {}, said() {}, now: Date.now }, async (options) => {
+      options.callbacks.onConnect({ sessionId: transport.session.session_id });
+      return new FakeSession(options);
+    });
+    await call.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    call.close();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(request).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(ended).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledTimes(2);
   });
 
   it("reports joining, finished utterances timed from the start, and the agent's turns, with the relay token", async () => {
