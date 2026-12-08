@@ -122,7 +122,7 @@
     },
     {
       "name": "coordinate_bots",
-      "description": "Assign concrete work or ask 1–4 existing OpenMausBot teammates from list_bots. Include constraints, done_when and needed files. Route to this room or the standing work thread. End your turn after sending. Results resume you here; verify and use rework for fixes. Never target your assigner or anyone above them; end your turn to reply instead. Do not thank finished teammates or repeat refusals unchanged.",
+      "description": "Use for work a teammate owns. The one way to hand work on: ask or assign 1–4 teammates from list_bots. Include constraints, done_when and files. Use this room or a standing work thread. Results return here and resume you, so end your turn after sending. Verify results and use rework for fixes. Never target whoever assigned you this work or anyone above it; end your turn to reply. Do not thank finished teammates or repeat refused calls unchanged.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
