@@ -249,9 +249,8 @@ import type { DataContext } from "./data-context.ts";
 import { promptWithDataContext } from "../shared/data-context.ts";
 import { admit, roomTurnHolds } from "./admission.ts";
 import {
-  cancelSteeredMessage, queuedSteerSender, drainSteeredMessages,
+  drainSteeredMessages,
   hasQueuedPersonMessage, hasQueuedSteeredMessages,
-  isSteeredMessageQueued,
   onSteeredQueueChange,
   queuedSteerSnapshot,
   queuedSteeredMessage,
@@ -322,19 +321,16 @@ import { voiceNoteFailure } from "./tts/errors.ts";
 import { createDecider, deciderReady, describeDecider } from "./decider/index.ts"; import { priorTurnUsedTools, resolveTurnEffort, effortAsVariant, turnEffortMessage } from "./decider/turn-effort.ts"; import { createExtractor, describeHelpers } from "./extractor/index.ts";
 import { createStopLineRoutes } from "./routes/stop-line.ts"; import { createSuggestedReplyRoutes } from "./routes/suggested-reply.ts"; import { createSideQuestionRoutes } from "./routes/side-question.ts"; import { sideActor, sideConversations } from "./side-conversations.ts"; import { lightModelFor } from "./suggested-reply/light-model.ts"; import { createSkillBurgerRoutes } from "./skill-burger/routes.ts"; import { migrateBotBurgers, skillBurgerEnabled } from "./skill-burger/store.ts"; import { createSkillBurgerRuns } from "./skill-burger/runs.ts"; import { createBurgerDesk } from "./skill-burger/desk.ts"; import { decideRoomResponder } from "./decider/room-routing.ts"; import { roomRoutingInput } from "./host/room-routing-input.ts";
 import { autoRoomDefault, lastAddressedBot, roomTurnMembers } from "./room-routing-members.ts";
-import { liveHistoryFrom, LiveSessionError, type LiveBot, type LiveHistoryMessage, type LiveVoiceModels } from "./live-call.ts";
-import { localLiveCodex } from "./live-codex.ts"; import { LiveCallController, LiveCallSignedOutError } from "./live-call-controller.ts"; import { liveSessionWiring } from "./live-session-wiring.ts";
-import { namesWorker, resolveLiveWorker } from "./live-worker-target.ts";
-import { liveCallSettings, liveSettingsFor, liveSettingsForClient, saveLiveSettings } from "./live-settings.ts"; import { azureLiveCallRefusal, liveScopeRefusal } from "./live-access.ts";
-import { recordLiveCall, spokenLineFields, titleLiveCall } from "./live-call-record.ts"; import { finalTurnBlock, noteGroupTurn, roomRoundPasses, roomTurnsPerMember, turnsPerMemberPatch, turnsSince } from "./room-round-turns.ts";
-import { narrateTool, toUtterances } from "./tts/speech-text.ts";
+import { automationEffect, createLiveHost } from "./host/live-host.ts";
+import { liveSettingsFor, liveSettingsForClient } from "./live-settings.ts"; import { liveScopeRefusal } from "./live-access.ts";
+import { spokenLineFields } from "./live-call-record.ts"; import { finalTurnBlock, noteGroupTurn, roomRoundPasses, roomTurnsPerMember, turnsPerMemberPatch, turnsSince } from "./room-round-turns.ts";
+import { narrateTool } from "./tts/speech-text.ts";
 import { createTtsRoutes } from "./routes/tts.ts";
 import { spokenTurn, turnStartLogLine } from "./turn-log.ts";
 import { TurnStops, logFailedTurn, outwardActions, stoppedTurnOutcome, turnEvidence } from "./turn-outcome.ts";
 import { buildRecoveryText, buildTurnContext, replaysNatively } from "./turn-context.ts"; import { resumePlan } from "./resume-plan.ts";
 import { Handoffs, isContextMessage, recordHanded, renderUnseen, sessionStart, withUnseenMessages, type ContextMessage } from "./delta-context.ts"; import { isFreshStart, sinceFreshStart } from "./fresh-start.ts";
 import { conversationImage, extractContinuationImages, extractReplayImages, extractTurnImages, nativeClips, turnMedia, videoFramesWithin } from "./turn-images.ts";
-import { callTitleExcerpt } from "./thread-title.ts";
 import { generateThreadTitle } from "./thread-title-generate.ts"; import { createAutomaticThreadTitles, type ThreadTitleGate } from "./host/thread-titles.ts"; import { createHandedThreadTitle } from "./host/handed-thread-title.ts"; import { handedMainThread, postHandedLine, writeHandedLine, type HandedLineDeps } from "./host/handed-line.ts";
 import { engineCommandCpuMs, engineProcessExited, engineProcessGone, ENGINE_EXIT_STALL_MS, stallLimitMs, stallNotice, TurnWatchdog } from "./turn-watchdog.ts"; import { createIdleThreads } from "./host/idle-threads.ts"; import { createDispatchClaims } from "./host/dispatch-claims.ts"; import { busyThreads } from "./thread-lookup.ts";
 import { TurnResources, type TurnOwner } from "./turn-resources.ts";
@@ -463,9 +459,7 @@ import { asSchedule, RoutineRequestService } from "./routine-requests.ts"; impor
 import { activeRoutinesContext } from "./active-routines-context.ts";
 import { createRefusedHandoffs } from "./host/refused-handoffs.ts"; import { createRefusedLending } from "./host/refused-lending.ts"; import { automationContextText, createAutomationReports, newestAutomationLines, routineRunNeedsReview } from "./automation-reports.ts"; import { createAutomationDestinations } from "./automation-destinations.ts"; import { createTeamRoutines } from "./host/team-routines.ts"; import { botOwner } from "../shared/bot-owner.ts"; import { forgetMember } from "./bot-owners.ts"; import { createProactive } from "./host/proactive.ts"; import { createFirstHourHooks, startFirstHour, welcomeDonePatch } from "./host/first-hour-host.ts"; import { greetingMessage } from "./host/first-hour.ts"; import { READ_AND_DRAFT_PARTS, READ_AND_DRAFT_REFUSAL, READ_AND_DRAFT_TOOLS, recordsAnswer } from "./read-and-draft.ts"; import { createPresenceRoutes } from "./routes/presence.ts"; import { needsYouNow } from "./today.ts"; import { createTeamPresenceHost } from "./host/team-presence-host.ts";
 import { engineLabel, LimitResetClock, nearLimitNote } from "./limit-resets.ts"; import { loadPlanUsage, planAccountsFromInstances } from "./plan-usage.ts"; import { LimitFailovers, limitBackupAllowed } from "./limit-failover.ts"; import { createLimitResetRoutes, type LimitResetRouteDeps } from "./routes/limit-resets.ts"; import { continueAfterLimitEnabled, createContinueAfterLimit } from "./host/continue-after-limit.ts";
-import { createLiveExecutionReceipts, type LiveExecutionEffect, type LiveReceiptScope } from "./live-execution-receipts.ts";
-import { createLiveNarrationCheckpoints } from "./live-narration-checkpoints.ts";
-import { spokenPaths, voiceDestinationRefusal } from "./live-file-scope.ts";
+import { spokenPaths } from "./live-file-scope.ts";
 import { agentRoutine, parseTriggerRequest, triggerTarget } from "./trigger-tools.ts"; import { WebhookRequestError, WebhookRequestService } from "./webhook-requests.ts"; import { createAppTriggerHost } from "./app-trigger-host.ts";
 import { appliesNow, directApply, ownSkillWriteApplies, UNDO_STALE, type DirectApply } from "./direct-apply.ts";
 import { createTeamMemoryRequests } from "./team-memory-requests.ts";
@@ -632,7 +626,6 @@ import { createComputerRoutes } from "./routes/computers.ts";
 import { createStatusRoutes } from "./routes/status.ts";
 import { findAntigravityLeftovers, removeAntigravityLeftovers } from "./drivers/antigravity-temp.ts";
 import { withAntigravityThinking } from "./drivers/antigravity-models.ts";
-import { createLiveRoutes } from "./routes/live.ts";
 import { createNotificationRoutes, notificationListedFor } from "./routes/notifications.ts";
 import { createTodayRoutes } from "./routes/today.ts"; import { createInboxRoutes } from "./routes/inbox.ts"; import { createSidebarSectionRoutes } from "./routes/sidebar-sections.ts";
 import { createToolTimingRoute, createUsageRoutes } from "./routes/usage.ts"; import { createPrivateRecords } from "./host/private-records.ts"; import { createPublishedApps } from "./host/published-apps.ts"; import { savedNetlifyToken } from "./host/netlify-sites.ts"; import { createIncludedHosting } from "./host/included-hosting.ts"; import { createAppPublisher } from "./host/app-publisher.ts"; import { createPublishedAppsRoutes } from "./routes/published-apps.ts";
@@ -12267,359 +12260,21 @@ ROUTES.push(createBrowserViewerRoutes({
 }));
 const internalToolRoutes = createInternalToolRoutes({ botUsage: { dataDir: DATA_DIR, guestDriven: cloudGuestDriven, caps: () => cfg.usageCaps, onPlan: (id) => registry.lastSnapshot(id)?.billing === "subscription", readableFrom: (threadId) => readableByThreadAudience(threadId, threadReadableFrom(threadId)), crossThreadReads: () => Boolean(CLOUD_HOME || ownHome.ownServer()), canReadCapTotals: () => Boolean(ownHome.ownServer() || (CLOUD_PERSONAL && cloudHome?.solo())) && !sessions.hasChatOnlyAccess(), knownThread: (botId, threadId) => Boolean(connectorThread(botId, threadId)) }, engineLimits: { instances: () => registry.instances(), configs: () => instanceConfigs(cfg), status: (instanceId) => registry.knownSnapshot(instanceId), load: (accounts) => loadPlanUsage({ accounts }), audienceOf: (threadId) => teamHost.audienceOf(threadId), guestDriven: cloudGuestDriven, dataDir: DATA_DIR }, helpers: { decider, extractor }, whatChanged: { dataDir: DATA_DIR, attachmentsDir: ATTACHMENTS_DIR, messages: (threadId) => store.messagesFor(threadId) }, notifications: { bot: (id) => store.bot(id), team: sharedMembership, broadcast }, xResearch: { credential: () => researchCredential(cfg.treg?.key), botEnabled: (botId) => store.bot(botId)?.xResearch !== false, cloudHome: CLOUD_HOME !== null, researchOff: () => researchAvailability.refused() }, appPublisher }); const waitRoutes = createWaitRoutes({ waits: botWaits, cloudHome: Boolean(CLOUD_HOME), sleeps: Boolean(CLOUD_HOME) && CLOUD_TEAM === null }); ROUTES.push(createXConnectorRoutes({ credential: () => researchCredential(cfg.treg?.key), included: () => xCredential(), unavailable: () => xResearchStatus().unavailable === true }));
 
-// Live calls: the client holds the WebRTC audio; the key never leaves the harness, which creates the session.
-function liveBotFor(botId: string): LiveBot {
-  const bot = store.bot(botId);
-  if (!bot) throw new LiveSessionError("That bot no longer exists.", 404);
-  return { name: bot.name, title: bot.title, description: bot.description, voice: bot.voice };
-}
-function liveHistoryFor(threadId: string): LiveHistoryMessage[] {
-  return liveHistoryFrom(sinceFreshStart(store.activePath(threadId)));
-}
-function liveVoiceModelsFor(botId: string, threadId: string): LiveVoiceModels {
-  const task = store.taskByThread(botId, threadId);
-  if (!task) return {};
-  const next = turnSelection(botId, threadId);
-  const running = task.busy ? directTurnBots.get(threadId)?.modelSelection : undefined;
-  return {
-    nextTask: next && redactSecretsInText(modelName(next), botId),
-    runningTask: running && redactSecretsInText(modelName(running), botId),
-  };
-}
-/** A signed-out or removed person's call must not keep reaching the bot or spending the key. */
-function liveSignedIn(auth: RequestAuth): boolean {
-  return auth.kind !== "session" || sessions.isLive(auth.session.id);
-}
-/** On the bot's own engine, which already saw the requests, so nothing new reaches OpenAI. */
-function liveCallTitle(botId: string, threadId: string, excerpt: string): Promise<string | null> | null {
-  const bot = store.projectBotForTask(botId, threadId);
-  if (!bot) return null;
-  const gate = threadTitleGate(bot, true);
-  return gate.ok ? generateThreadTitle(gate.instance, excerpt, "call") : null;
-}
-const liveWiring = liveSessionWiring({ codex: () => localLiveCodex(cfg, DESKTOP_MANAGED && !CLOUD_HOME && !HOSTED_WORKSPACE), bot: liveBotFor, history: liveHistoryFor, voiceModels: liveVoiceModelsFor, cloudHome: Boolean(CLOUD_HOME), othersOnLoopback: adminActivityRecording, saveAgent: (agent) => { saveConfig({ live: agent }); Object.assign(cfg, loadConfig()); }, language: appLanguage, fishAgentLanguage: () => cfg.live?.fishAgentLanguage, historyLimits: () => cfg.live });
-const liveExecution = createLiveExecutionReceipts(DATA_DIR);
-function nativeVoiceSource(threadId: string, row: Message | undefined): Message | undefined {
-  if (!row?.replyToId || row.via !== "call") return;
-  const source = store.activePath(threadId).find((line) => line.id === row.replyToId);
-  return isNativeVoiceSource(row, source) ? source : undefined;
-}
-function isNativeVoiceSource(row: Message, source: Message | undefined): boolean {
-  return Boolean(row.role === "user" && row.callId && row.via === "call" && row.replyToId &&
-    row.sendId === `voice-${row.callId}-${row.replyToId}` && source?.role === "user" &&
-    source.voiceTurn?.callId === row.callId && source.sender?.id === row.sender?.id);
-}
-function nativeRequestAt(capability: Pick<InternalCapability, "botId" | "threadId" | "generation">): { row: Message; source: Message } | undefined {
-  const { botId, threadId, generation } = capability;
-  const owner = directRequestOwners.get(threadId);
-  if (!owner?.messageId || owner.stopped || !owner.generations.has(generation) || !store.taskByThread(botId, threadId)) return;
-  const row = store.activePath(threadId).find((line) => line.id === owner.messageId);
-  const source = nativeVoiceSource(threadId, row);
-  return row && source ? { row, source } : undefined;
-}
-function voiceScheduleScope(capability: InternalCapability) {
-  const native = nativeRequestAt(capability);
-  if (!native) return;
-  const text = (native.source.text ?? "").trim();
-  const negative = /\b(?:never|don['\u2019]?t|do not)\b|\u092E\u0924|\u0928\u0939\u0940\u0902/iu.test(text);
-  const setup = /(?:^|\b(?:please|can you|could you|would you)\s+)(?:remind|schedule|monitor|watch|check back|follow up|notify|ping me|let me know|tell me when|set up|create|start|change|update|resume|run)\b/iu;
-  const scheduleTerms = /\b(?:remind(?:er)?|schedule|routine|automation|monitor(?:ing)?|watch|check back|follow up|notify|ping me|let me know|tell me when|every|daily|weekly|tomorrow)\b/iu;
-  const timedRequest = /^(?:every|in|at|tomorrow|when|whenever)\b.{0,100}\b(?:remind me|let me know|notify me|check back|send me|summarize|review)\b/iu;
-  const cancel = /(?:^|\b(?:please|can you|could you|would you)\s+)(?:cancel|stop|remove|disable|delete|pause)\b/iu;
-  return { id: native.row.id,
-    allowsCreate: !negative && (setup.test(text) && scheduleTerms.test(text) || timedRequest.test(text) || /\u092F\u093E\u0926 \u0926\u093F\u0932\u093E/iu.test(text)),
-    allowsCancel: !negative && (cancel.test(text) || /\u092C\u0902\u0926 \u0915\u0930\u094B|\u0930\u0926\u094D\u0926 \u0915\u0930\u094B|\u0930\u094B\u0915\u094B/iu.test(text)),
-    allowsCancelAll: /\b(?:all|every)\b|\u0938\u092D\u0940|\u0938\u093E\u0930\u0947/iu.test(text),
-  };
-}
-function recordLiveEffect(capability: Pick<InternalCapability, "botId" | "threadId" | "generation">, effect: LiveExecutionEffect): void {
-  const { botId, threadId } = capability;
-  const native = nativeRequestAt(capability);
-  if (!native) return;
-  const scope: LiveReceiptScope = { botId, threadId, user: native.row.sender?.id ?? "local-owner", requestId: native.row.id };
-  try { liveExecution.record(scope, effect); }
-  catch { console.warn("Could not record a verified live execution effect."); }
-}
-function automationEffect(action: string): LiveExecutionEffect["operation"] | undefined {
-  switch (action) {
-    case "create": return "created";
-    case "update": return "changed";
-    case "pause": return "paused";
-    case "resume": return "resumed";
-    case "delete": return "cancelled";
-    default: return undefined;
-  }
-}
-function ownLiveRequest(auth: RequestAuth, threadId: string, taskId: string): Message | undefined {
-  const row = store.activePath(threadId).find((line) => line.id === taskId);
-  const person = auth.kind === "session" ? actorKey(auth) : undefined;
-  return row && row.sender?.id === person && nativeVoiceSource(threadId, row) ? row : undefined;
-}
-function liveWorkers(auth: RequestAuth, botId: string, threadId: string) {
-  const visible = visibleTo(viewerFor(auth));
-  if (!liveSignedIn(auth) || !store.taskByThread(botId, threadId) || !visible.thread(threadId)) return [];
-  const lines = new Map(store.activePath(threadId).map((row) => [row.id, row]));
-  const actor = auth.kind === "session" ? actorKey(auth) : undefined;
-  const owner = directRequestOwners.get(threadId);
-  const nodes = coordinator.inThread(threadId).filter((node) => !node.parentId && node.botId === botId);
-  const workers = nodes.flatMap((root) => {
-    const taskId = root.voiceRequestId ?? (owner?.generations.has(root.id) ? owner.messageId : undefined);
-    const row = taskId && lines.get(taskId);
-    const source = row && row.replyToId ? lines.get(row.replyToId) : undefined;
-    if (!taskId || !row || row.sender?.id !== actor || !isNativeVoiceSource(row, source)) return [];
-    const requestId = taskId;
-    return coordinator.children(root.id).flatMap(function collect(node): Array<{ node: HandoffView; taskId: string; workerId: string; name?: string; title?: string }> {
-      if (!visible.thread(node.threadId) || (node.groupId && !visible.group(node.groupId))) return [];
-      const redact = (text: string | undefined) => text && redactSecretsInText(text, node.botId).slice(0, 120);
-      const title = node.groupId ? store.groupTaskByThread(node.groupId, node.threadId)?.title : store.taskByThread(node.botId, node.threadId)?.title;
-      return [{ node, taskId: requestId, workerId: node.id, name: redact(store.bot(node.botId)?.name), title: redact(title) },
-        ...coordinator.children(node.id).flatMap(collect)];
-    });
-  }).sort((a, b) => a.node.createdAt - b.node.createdAt || a.workerId.localeCompare(b.workerId));
-  return workers.map((worker, index) => ({ ...worker, ordinal: index + 1 }));
-}
-
-function liveWorkerSteering(node: HandoffView) {
-  const generation = directTurnGenerationByThread.get(node.threadId);
-  if (node.groupId || node.status !== "running" || !generation || directCoordinationSettlers.get(generation)?.nodeId !== node.id ||
-      store.taskByThread(node.botId, node.threadId)?.activity === "waiting-on-you" || openPersonCard(node.threadId)) return;
-  const adapter = runningTurnEngines.get(node.threadId)?.adapter;
-  return adapter?.steer ? { generation, adapter } : undefined;
-}
-const liveCalls = new LiveCallController({
-  store,
-  send: async ({ auth, botId, threadId, text, callId, sourceMessageId }) => {
-    if (!liveSignedIn(auth)) throw new LiveCallSignedOutError();
-    const source = sourceMessageId ? store.activePath(threadId).find((row) => row.id === sourceMessageId && row.role === "user" && row.voiceTurn?.callId === callId) : undefined;
-    if (sourceMessageId && !source) throw new Error("The voice request is no longer in this conversation.");
-    if (source && (source.sender?.id !== (auth.kind === "session" ? actorKey(auth) : undefined) ||
-        !visibleTo(viewerFor(auth)).thread(threadId))) throw new Error("The caller no longer owns this request.");
-    const runningRequest = directRequestOwners.get(threadId)?.messageId;
-    const receipt = await acceptDirectSend({
-      botId, threadId, text: source ? "Work on the linked voice request." : text,
-      sendId: source ? `voice-${callId}-${source.id}` : phones.sendIdFor(auth),
-      ...(source ? { replyTo: source } : {}),
-      sender: messageSender(auth) ?? (auth.kind === "session" ? { name: "User", id: actorKey(auth) } : undefined),
-      trigger: usageTriggerFor(auth),
-      via: "call",
-      callId,
-      personPresent: true, admin: runActor(auth).admin,
-    });
-    if ("queued" in receipt) return { kind: "queued", queueId: receipt.queueId };
-    return { kind: receipt.steered ? "steered" : "started", messageId: receipt.message.id, ...(source && receipt.steered && runningRequest ? { requestMessageId: runningRequest } : {}) };
-  },
-  recordVoice: ({ auth, botId, threadId, callId, segmentId, role, text }) => {
-    const bot = store.bot(botId);
-    if (!bot || !liveSignedIn(auth) || !store.taskByThread(botId, threadId)) return undefined;
-    const row = store.appendMessage(threadId, {
-      role, kind: "text", text, voiceTurn: { callId, segmentId },
-      ...(role === "user" ? { via: "call" as const, callId, sender: messageSender(auth) ?? (auth.kind === "session" ? { name: "User", id: actorKey(auth) } : undefined) } : {}),
-    });
-    markTaskContextExternallyUpdated(bot, threadId);
-    return row.id;
-  },
-  recentVoiceHistory: liveHistoryFor,
-  narrationCheckpoints: createLiveNarrationCheckpoints(DATA_DIR),
-  verifiedEffects: liveExecution.read,
-  runtimeOutcome: ({ auth, botId, threadId, requestId }) => {
-    if (!liveSignedIn(auth) || !visibleTo(viewerFor(auth)).thread(threadId) || !ownLiveRequest(auth, threadId, requestId)) return;
-    const node = coordinator.inThread(threadId).findLast(row => !row.parentId && row.botId === botId && row.voiceRequestId === requestId);
-    if (!node) return;
-    if (node.status === "completed" || node.status === "failed" || node.status === "cancelled") return node.status;
-    return "running";
-  },
-  scopedTasks: ({ auth, botId, threadId, taskId, workerId, workerRef }) => {
-    if (!liveSignedIn(auth) || !store.taskByThread(botId, threadId) || !visibleTo(viewerFor(auth)).thread(threadId)) return;
-    const actor = auth.kind === "session" ? actorKey(auth) : undefined;
-    const { messages: lines } = store.messagesTail(threadId, 220);
-    const requests = lines.filter((line) => line.role === "user" && line.sender?.id === actor && (!taskId || taskId === line.id) &&
-      line.via === "call" && line.replyToId && line.sendId === `voice-${line.callId}-${line.replyToId}`).slice(-6);
-    const roots = new Map(coordinator.inThread(threadId).filter((row) => row.botId === botId && !row.parentId && row.voiceRequestId)
-      .map((row) => [row.voiceRequestId, row]));
-    const tasks = requests.map((line) => {
-      const terminal = lines.findLast((other) => other.requestMessageId === line.id && other.turnSucceeded !== undefined && !other.from);
-      const running = directRequestOwners.get(threadId)?.messageId === line.id;
-      const runtime = roots.get(line.id);
-      const waiting = store.taskByThread(botId, threadId)?.activity === "waiting-on-you";
-      const status = line.requestCancelled || runtime?.status === "cancelled" ? "cancelled"
-        : runtime?.status === "completed" ? "coordination completed"
-          : runtime?.status === "failed" ? "failed"
-            : runtime || running ? waiting ? "waiting for a response in chat" : runtime?.status === "waiting" ? "waiting on workers" : "running"
-              : terminal ? terminal.turnSucceeded ? "agent turn completed" : "agent turn failed" : "outcome uncertain";
-      return { taskId: line.id, status, effects: taskId ? liveExecution.read({ user: actor ?? "local-owner", botId, threadId, requestId: line.id }) : undefined };
-    });
-    const scoped = liveWorkers(auth, botId, threadId).filter((worker) => !taskId || worker.taskId === taskId);
-    const visibleWorkers = new Map(scoped.map(({ workerId, node }) => [workerId, node]));
-    const exact = workerId ?? (workerRef ? resolveLiveWorker(workerRef, scoped)?.workerId : undefined);
-    const candidates = exact || workerRef ? scoped.filter((worker) => worker.workerId === exact) : scoped;
-    const active = candidates.filter(({ node }) => !["completed", "failed", "cancelled"].includes(node.status));
-    const finished = candidates.filter(({ node }) => ["completed", "failed", "cancelled"].includes(node.status));
-    const workers = (exact ? candidates : [...active.slice(0, 20), ...finished.slice(-4)]).map(({ node, taskId, workerId, name, title, ordinal }) => {
-      const unstarted = node.status === "queued" && node.executions === 0;
-      return {
-        workerId, taskId, ordinal, name, title, parentWorkerId: node.parentId === node.rootId ? undefined : node.parentId,
-        status: node.pausedByCaller ? "paused before dispatch" : node.status,
-        ...(node.dependsOn?.length ? { prerequisites: node.dependsOn.filter(id => visibleWorkers.has(id)).map(id => ({
-          workerId: id, status: visibleWorkers.get(id)?.status,
-        })), waitingForPrerequisites: node.status === "queued" && node.dependsOn.some(id => coordinator.node(id)?.status !== "completed") } : {}),
-        outcome: node.outcome,
-        ...(node.runningRevision ? { lastRevision: node.runningRevision.state === "submitted" && node.status !== "running" ? "uncertain" : node.runningRevision.state } : {}),
-        lastProgressAt: node.lastProgressAt, models: liveVoiceModelsFor(node.botId, node.threadId),
-        controls: { cancel: !["completed", "failed", "cancelled"].includes(node.status), pause: unstarted && !node.pausedByCaller,
-          resume: Boolean(node.pausedByCaller), revise: unstarted || Boolean(liveWorkerSteering(node)) },
-        ...(exact && ["completed", "failed"].includes(node.status) ? {
-          reportedResult: redactSecretsInText(node.result, node.botId).slice(0, 1_400), externalActionVerified: false,
-        } : {}),
-      };
-    });
-    const workerCounts = candidates.reduce<Partial<Record<HandoffView["status"], number>>>((counts, { node }) => {
-      counts[node.status] = (counts[node.status] ?? 0) + 1;
-      return counts;
-    }, {});
-    return { tasks, workers, workerCounts, additionalActiveWorkers: Math.max(0, active.length - 20),
-      ...(workerRef && !exact ? { workerLookup: "No unique match. Ask for the worker number or ID." } : {}) };
-  },
-  controlVoiceWorker: async ({ auth, botId, threadId, taskId, workerId, action, text, sourceId }) => {
-    const workers = liveWorkers(auth, botId, threadId);
-    const worker = resolveLiveWorker(text, workers, workerId, action);
-    if (!worker || (taskId && taskId !== worker.taskId)) {
-      const clearlyParent = (taskId && text.includes(taskId)) || /\b(?:whole|entire|parent|main) (?:task|request)\b/iu.test(text);
-      if (workerId || namesWorker(text) || (workers.length > 0 && !clearlyParent)) {
-        return "No work was changed. Ask the caller to identify one worker by its name, number, or canonical ID.";
-      }
-      return;
-    }
-    const { node } = worker;
-    if (["completed", "failed", "cancelled"].includes(node.status)) return "That worker has already ended. Check its recorded outcome.";
-    if (action === "cancel") {
-      return coordinator.stopHandoff(node.id) === "stopped"
-        ? "Cancellation was recorded for the selected worker and its dependents."
-        : "No worker was stopped. Check its latest status.";
-    }
-    if (action === "pause" || action === "resume") {
-      if (action === "pause" && node.pausedByCaller) return "That worker's dispatch is already paused.";
-      if (action === "resume" && node.status === "running") return "That worker is already running.";
-      if (!coordinator.pauseHandoff(node.id, action === "pause")) {
-        return node.status === "running" ? "This running worker cannot be suspended safely. It is still running."
-          : "That worker is not in a queue state that supports this action.";
-      }
-      return action === "pause" ? "That worker's dispatch is paused." : "That worker is eligible for dispatch again.";
-    }
-    if (coordinator.reviseQueuedHandoff(node.id, text)) return "The caller's revised instructions were saved for this worker's first turn.";
-    const steering = liveWorkerSteering(node);
-    if (!steering) return "This worker cannot accept a revision in its current engine or state.";
-    if (!coordinator.recordHandoffRevision(node.id, sourceId, "submitted")) return "No new revision was submitted. Check the worker's last revision.";
-    const result = await steering.adapter.steer!(node.threadId, personPrompt(node.threadId, messageSender(auth), text)).catch(() => "indeterminate" as const);
-    if (directTurnGenerationByThread.get(node.threadId) !== steering.generation || result === "indeterminate") {
-      coordinator.recordHandoffRevision(node.id, sourceId, "uncertain");
-      return "Revision outcome is uncertain. Check the worker before retrying.";
-    }
-    coordinator.recordHandoffRevision(node.id, sourceId, result === "steered" ? "accepted" : "refused");
-    return result === "steered" ? "The worker's engine accepted the revised instructions." : "The worker did not accept the revision.";
-  },
-  cancelVoiceTask: async ({ auth, botId, threadId, taskId, queued }) => {
-    if (!liveSignedIn(auth) || !store.taskByThread(botId, threadId) || !visibleTo(viewerFor(auth)).thread(threadId)) return "The requested work is unavailable.";
-    const actor = runActor(auth);
-    if (queued) {
-      const waiting = queuedSteerSender(botId, threadId, taskId);
-      if (!waiting || runOwners.removeRefusal(threadId, waiting.sender, actor)) return "That queued task is unavailable.";
-      return cancelSteeredMessage(botId, taskId, threadId) ? "That queued task was cancelled." : "The task left the queue. Check task status before retrying.";
-    }
-    if (runOwners.stopRefusal(threadId, actor) || !ownLiveRequest(auth, threadId, taskId)) return "The requested work is unavailable.";
-    const current = directRequestOwners.get(threadId);
-    if (current?.messageId !== taskId || current.stopped || !threadBusy(botId, threadId)) return "That request is no longer the active turn.";
-    await stopThreadForPerson(botId, threadId, messageSender(auth));
-    return directRequestOwners.get(threadId)?.messageId === taskId && !directRequestOwners.get(threadId)?.stopped
-      ? "A stop was requested. Check the chat for its outcome." : "The stop was recorded for that task.";
-  },
-  reviseVoiceTask: async ({ auth, botId, threadId, taskId, text }) => {
-    const owner = directRequestOwners.get(threadId);
-    const instance = runningTurnEngines.get(threadId);
-    if (!liveSignedIn(auth) || !visibleTo(viewerFor(auth)).thread(threadId) || !store.taskByThread(botId, threadId) ||
-        owner?.messageId !== taskId || owner.stopped || !ownLiveRequest(auth, threadId, taskId) || runOwners.stopRefusal(threadId, runActor(auth))) {
-      return "That request is no longer the caller's active turn.";
-    }
-    if (!instance?.adapter.capabilities.queueing || !instance.adapter.steer) return "This engine does not expose in-place revision.";
-    const result = await instance.adapter.steer(threadId, personPrompt(threadId, messageSender(auth), text)).catch(() => "indeterminate" as const);
-    if (directRequestOwners.get(threadId) !== owner || result === "indeterminate") return "Revision outcome is uncertain. Check the chat before retrying.";
-    return result === "steered" ? "The revised instructions were delivered to that running turn. Its permissions are unchanged." : "The running turn did not accept the revision.";
-  },
-  recallVoice: ({ auth, botId, threadId, terms }) => {
-    const visible = visibleTo(viewerFor(auth));
-    const bot = store.bot(botId);
-    if (!bot || bot.memoryEnabled === false || !liveSignedIn(auth) || !visible.thread(threadId) || !store.taskByThread(botId, threadId)) return [];
-    const readable = threadReadableFrom(threadId);
-    const threads = store.tasks(botId).filter((task) => task.threadId !== threadId && visible.thread(task.threadId) &&
-      readable(task.threadId) && outsideLineage.mayReach(task.threadId, threadId) && !proactive.fence.confines(task.threadId) && !botApiThread(task.threadId))
-      .sort((a, b) => (b.updatedAt ?? b.createdAt) - (a.updatedAt ?? a.createdAt)).slice(0, 100).map((task) => task.threadId);
-    const excerpt = (text: string) => redactSecretsInText(text, botId).slice(0, 350);
-    const notes = teamHost.memoryIds(botId, threadId).slice(0, 4).flatMap((id) => searchMemoryFiles(id, terms, 4)).slice(0, 4)
-      .map((entry) => ({ ...entry, snippet: excerpt(entry.snippet) }));
-    const conversations = recallMessages(terms, threads, 4).map((hit) => ({
-      threadId: hit.threadId, messageId: hit.messageId, at: hit.at, role: hit.role, excerpt: excerpt(hit.snippet),
-    }));
-    return { notes, conversations };
-  },
-  voiceScopeRefusal: async ({ auth, botId, threadId, text }) => {
-    const task = store.taskByThread(botId, threadId);
-    const workspace = task?.cwd ?? store.bot(botId)?.cwd ?? workspaceDir(botId);
-    const allowed = Boolean(task && liveSignedIn(auth) && visibleTo(viewerFor(auth)).thread(threadId) &&
-      (auth.kind === "loopback" ? auth.trust !== "service" : auth.scopes.includes("admin")));
-    return voiceDestinationRefusal(text, workspace, allowed);
-  },
-  voiceModels: liveVoiceModelsFor,
-  respond: async (input) => {
-    const result = await respondToCard({ ...input, via: "call" });
-    if (result.ok) return { ok: true };
-    if (result.status === 401) throw new LiveCallSignedOutError();
-    return { ok: false, error: result.error };
-  },
-  queued: isSteeredMessageQueued, signedIn: liveSignedIn,
-  personKey: (auth) => auth.kind === "session" ? actorKey(auth) : undefined,
-  activity: (botId, threadId) => {
-    const task = store.taskByThread(botId, threadId);
-    if (!task?.busy) return "idle";
-    return task.activity === "waiting-on-you" ? "waiting" : "working";
-  },
-  broadcast: (frame) => broadcast(frame, { adminOnly: true }),
-  codexProgress: (frame) => deliverLiveCodexProgress(sseClients, frame),
-  settings: (botId) => liveCallSettings(cfg, botId ? store.bot(botId) ?? undefined : undefined), botVoice: (botId) => store.bot(botId)?.liveVoice,
-  azureRefusal: (auth) => azureLiveCallRefusal(auth, { othersOnLoopback: adminActivityRecording() }),
-  ...liveWiring.calls,
-  speakable: (text) => toUtterances(text),
-  // One "call" row per call: its id, times and length, never anything said on it.
-  recordCall: (input) => {
-    const row = recordLiveCall({
-      chatExists: (botId, threadId) => Boolean(store.taskByThread(botId, threadId)),
-      appendMessage: (threadId, message) => store.appendMessage(threadId, message),
-    }, input);
-    if (row) {
-      void titleLiveCall({
-        messagesFor: (threadId) => store.messagesFor(threadId),
-        patchMessage: (threadId, messageId, patch) => store.patchMessage(threadId, messageId, patch),
-        excerpt: callTitleExcerpt,
-        title: liveCallTitle,
-        scrub: redactSecretsInText,
-      }, { threadId: input.threadId, row });
-    }
-  },
-  log: (line) => console.log(line),
+const { calls: liveCalls, routes: liveRoutes, reportLiveWorker: emitLiveWorkerUpdate, nativeVoiceSource, nativeRequestAt, voiceScheduleScope, recordLiveEffect } = createLiveHost({
+  store, cfg, sessions, coordinator, dataDir: DATA_DIR, localCodex: DESKTOP_MANAGED && !CLOUD_HOME && !HOSTED_WORKSPACE, cloudHome: Boolean(CLOUD_HOME),
+  adminActivityRecording, appLanguage, turnSelection, modelName, threadTitleGate,
+  runningModel: (threadId) => directTurnBots.get(threadId)?.modelSelection, directRequest: (threadId) => directRequestOwners.get(threadId),
+  generation: (threadId) => directTurnGenerationByThread.get(threadId), coordinationNode: (generation) => directCoordinationSettlers.get(generation)?.nodeId,
+  runningAdapter: (threadId) => runningTurnEngines.get(threadId)?.adapter, openPersonCard, visibleFor: (auth) => visibleTo(viewerFor(auth)),
+  actorKey, acceptDirectSend, messageSender, runActor, sendIdFor: (auth) => phones.sendIdFor(auth), markTaskContextExternallyUpdated,
+  runOwners, threadBusy, stopThreadForPerson, personPrompt, threadReadableFrom, mayReach: (from, to) => outsideLineage.mayReach(from, to),
+  confined: (threadId) => proactive.fence.confines(threadId), botApiThread, memoryIds: (botId, threadId) => teamHost.memoryIds(botId, threadId), respondToCard,
+  broadcast: (frame) => broadcast(frame, { adminOnly: true }), codexProgress: (frame) => deliverLiveCodexProgress(sseClients, frame),
+  providerConfigBusy: () => providerConfigBusy, settingsChanged: () => broadcast({ kind: "config", ...configStatus() }),
+  deviceRevoked: (device) => { phonePush.forget(`companion:${device}`); phoneActivity.forget(`companion:${device}`); },
 });
 sessions.onSessionRevoked((sessionId) => liveCalls.sessionRevoked(sessionId)); sessions.onSessionRevoked((sessionId) => { phonePush.forget(`session:${sessionId}`); phoneActivity.forget(`session:${sessionId}`); }); ROUTES.push(createPhonePushRoutes({ push: phonePush, live: (auth) => auth.kind === "loopback" || sessions.isLive(auth.session.id) }), createPhoneActivityRoutes({ push: phonePush, activity: phoneActivity, live: (auth) => auth.kind === "loopback" || sessions.isLive(auth.session.id) }), createPhonePresenceRoutes({ live: (auth) => auth.kind === "loopback" || sessions.isLive(auth.session.id), away: (key, away) => { for (const client of sseClients) if (client.pushKey === key) client.away = away; } }));
-reportLiveRuntimeChange = (threadId) => liveCalls.runtimeChanged(threadId);
-reportLiveWorker = (node) => {
-  const root = coordinator.node(node.rootId);
-  if (!root?.voiceRequestId) return;
-  liveCalls.workerUpdate(root.threadId, root.botId, node.id, (auth) => {
-    const worker = liveWorkers(auth, root.botId, root.threadId).find((candidate) => candidate.workerId === node.id);
-    if (!worker) return;
-    const identity = JSON.stringify({ ordinal: worker.ordinal, title: worker.title ?? worker.name, workerId: worker.workerId });
-    if (node.status === "completed") return `Worker ${identity} finished its agent turn.`;
-    if (node.outcome === "dependency_failed") return `Worker ${identity} could not run because a prerequisite failed or was cancelled.`;
-    if (node.status === "failed") return `Worker ${identity} failed its assigned turn.`;
-    if (node.status === "cancelled") return `Worker ${identity} was cancelled.`;
-  });
-};
+reportLiveRuntimeChange = (threadId) => liveCalls.runtimeChanged(threadId); reportLiveWorker = emitLiveWorkerUpdate;
 ROUTES.push(createDataRoutes({
   bot: (id) => store.bot(id),
   engine: dataEngine,
@@ -12627,25 +12282,7 @@ ROUTES.push(createDataRoutes({
   compileChart, validateVegaLite, renderer: chartRenderer,
   exportRoots: dataExportRoots,
 }));
-ROUTES.push(createLiveRoutes({
-  calls: liveCalls, deviceRevoked: (device) => { phonePush.forget(`companion:${device}`); phoneActivity.forget(`companion:${device}`); },
-  resolveTarget: (botId, threadId) => {
-    const bot = store.bot(botId);
-    if (!bot) return null;
-    const target = threadId ?? bot.threadId;
-    if (store.botByThread(target)?.id !== bot.id) return null;
-    return { botId: bot.id, botName: bot.name, threadId: target };
-  },
-  settings: () => liveSettingsFor(cfg),
-  fishRelay: liveWiring.fishRelay,
-  saveSettings: async (patch) => {
-    if (providerConfigBusy) throw Object.assign(new Error("Settings are already being updated. Try again in a moment."), { status: 409 });
-    saveLiveSettings(cfg, patch);
-    Object.assign(cfg, loadConfig());
-    broadcast({ kind: "config", ...configStatus() });
-    return liveSettingsFor(cfg);
-  },
-}));
+ROUTES.push(liveRoutes);
 ROUTES.push(
   createRoutineRoutes({
     routines: () => routines!,

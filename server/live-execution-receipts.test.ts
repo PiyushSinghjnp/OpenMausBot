@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createLiveExecutionReceipts, spokenExecutionOutcome } from "./live-execution-receipts.ts";
 import { authorizeVoiceWrite, spokenPaths, voiceDestinationRefusal } from "./live-file-scope.ts";
-import { answerClientFileRequest } from "./drivers/acp/client-file-request.ts";
+import { allowsAcpVoiceEdit, answerClientFileRequest } from "./drivers/acp/client-file-request.ts";
 import { createLiveNarrationCheckpoints, narrationCheckpointSchema } from "./live-narration-checkpoints.ts";
 
 const scope = { user: "caller", botId: "bot", threadId: "thread", requestId: "request" };
@@ -43,6 +43,10 @@ describe("spoken file authorization", () => {
     symlinkSync(misheard, redirected, process.platform === "win32" ? "junction" : "dir");
     const redirectedFile = join(redirected, "summary.txt");
     await expect(authorizeVoiceWrite(redirectedFile, authorized, [redirectedFile])).rejects.toThrow();
+    await expect(allowsAcpVoiceEdit({ locations: [{ path: intended }] }, authorized, [intended])).resolves.toBe(true);
+    await expect(allowsAcpVoiceEdit({ rawInput: { from: intended, to: mistaken } }, authorized, [intended])).resolves.toBe(false);
+    await expect(allowsAcpVoiceEdit({ rawInput: { path: redirectedFile } }, authorized, [redirectedFile])).resolves.toBe(false);
+    await expect(allowsAcpVoiceEdit({}, authorized, [intended])).resolves.toBe(false);
     const responses: unknown[] = [];
     const writes: string[] = [];
     const send = (response: unknown) => responses.push(response);

@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 
 import { resolveAcpClientPath } from "./client-path.ts";
 import { authorizeVoiceWrite } from "../../live-file-scope.ts";
+import type { TurnImageInput } from "../../contracts.ts";
 import { writeFileAtomic } from "../../atomic.ts";
 
 const CLIENT_FILE_MAX_BYTES = 8 * 1024 * 1024;
@@ -64,4 +65,25 @@ export async function answerClientFileRequest(msg: any, context: {
       error: { code: -32602, message: error instanceof Error ? error.message : String(error) },
     });
   }
+}
+
+export async function allowsAcpVoiceEdit(toolCall: { locations?: unknown; rawInput?: Record<string, unknown> }, cwd: string, targets: readonly string[]): Promise<boolean> {
+  const locations: unknown[] = Array.isArray(toolCall.locations) ? toolCall.locations.map((location: { path?: unknown }) => location?.path) : [];
+  const raw = toolCall.rawInput;
+  const paths = [...locations, ...[raw?.filePath, raw?.path, raw?.from, raw?.to].filter((path) => path !== undefined)];
+  if (!paths.length) return false;
+  try {
+    await Promise.all(paths.map((path) => authorizeVoiceWrite(path, cwd, targets)));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function readAcpImageBlocks(images: readonly TurnImageInput[]) {
+  return Promise.all(images.map(async (image) => ({
+    type: "image" as const,
+    data: (await readFile(image.path)).toString("base64"),
+    mimeType: image.mime,
+  })));
 }

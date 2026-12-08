@@ -5,11 +5,14 @@ import { redactSecretsInText } from "../../shared/redact.ts";
 import { hostFaultOf, retryCannotFix } from "../host-fault.ts";
 import { composeEnvelope } from "./envelope.ts";
 import { assignmentLevel } from "./level.ts";
+import { BRIEF_MAX, controlQueued, dependencyState, markRevisionUncertain, recordRevision, sameDependencies, validPrerequisites, type BeginRequest } from "./assignment-control.ts";
 import type { RuntimeStore } from "./store.ts";
 import { answersSender, asking, awaited, childrenSince, settledSince, clip, continuations, CUT_TWICE, duration, isTerminal, loopStop, nextGuard, outwardDetail, ownsConversation, ownThread, path, restartNote, wakeOwner } from "./tree.ts";
-import { DEFAULT_LIMITS, STOPPED_BEFORE_RESUME, STOPPED_BEFORE_START, STOPPED_BY_USER, STOPPED_WITH_REQUEST, type Answerer, type Assignment, type Assignee, type Clock, type EndResult, type EnqueueRequest, type EnqueueResult, type EnvelopeNames,
-  type EventKind, type InboxItem, type InboxKind, type Level, type Limits, type LiveEdge, type Origin, type Outcome, type Owner,
-  type Reply, type Requester, type RunInput, type RunResult, type StatusView, type TurnRunner } from "./types.ts";
+import { DEFAULT_LIMITS, STOPPED_BEFORE_RESUME, STOPPED_BEFORE_START, STOPPED_BY_USER, STOPPED_WITH_REQUEST, type Answerer, type Assignment, type Clock, type EndResult, type EnqueueRequest, type EnqueueResult, type EnvelopeNames,
+  type EventKind, type InboxItem, type InboxKind, type Limits, type LiveEdge, type Outcome, type Owner,
+  type RunInput, type RunResult, type StatusView, type TurnRunner } from "./types.ts";
+
+export type { BeginRequest } from "./assignment-control.ts";
 
 export interface RuntimeOptions {
   /** Default: Date.now and performance.now. */
@@ -35,29 +38,8 @@ export const RERUN_HELD = "waiting its turn to start again after the restart";
 /** A cut turn is not run again once newer work in its conversation started first: it would answer out of order. */
 export const RERUN_SUPERSEDED = "cut by a restart; newer work in this conversation started before it could run again, so it was not run again";
 
-export interface BeginRequest {
-  /** The host's own id for the requesting turn (its generation); default a fresh uuid. */
-  id?: string;
-  origin: Origin;
-  /** person | routine_run | external_runtime */
-  requester: Requester;
-  /** The requesting conversation's own bot and thread. */
-  assignee: Assignee;
-  /** The person's message or the routine's instructions (at most 12 000 characters). */
-  brief: string;
-  level: Level;
-  /** Default "resume"; external runtimes use "poll". */
-  reply?: Reply;
-  goalRunId?: string;
-  voiceRequestId?: string;
-}
-
-const BRIEF_MAX = 12_000;
 const RESULT_MAX = 12_000;
 const DETAIL_MAX = 400;
-export function sameDependencies(a: readonly string[] = [], b: readonly string[] = []): boolean {
-  return a.length === b.length && a.every((id) => b.includes(id));
-}
 /** Ticks a settlement the store refused is retried on; past them it is dropped, so the tree's own expiry ends it. */
 const SETTLE_RETRIES = 5;
 /** progress() runs once per runtime event; lastActivityAt catches up at this cadence, not per event. */
@@ -123,10 +105,7 @@ export class Runtime {
       for (const snapshot of live) {
         const n = this.store.get(snapshot.id);
         if (!n || isTerminal(n)) continue;
-        if (n.runningRevision?.state === "submitted") {
-          n.runningRevision = { ...n.runningRevision, state: "uncertain", at: now };
-          this.store.update(n, { kind: "caller_control", at: now, detail: `revision uncertain: ${n.runningRevision.sourceId}` });
-        }
+        markRevisionUncertain(this.store, n, now);
         if (n.status === "needs_input") {
           this.store.update(n, { kind: "restart_reconciled", at: now, detail: "needs_input: parked again" });
           this.touch(n);
@@ -242,11 +221,7 @@ export class Runtime {
     const root = lineage[0];
     const target = req.assignee;
     const dependsOn = [...new Set(req.dependsOn)];
-    if (dependsOn.length && (!parent || mode === "notify" || reply === "none" ||
-      dependsOn.some(id => {
-        const prerequisite = this.store.get(id);
-        return prerequisite?.parentId !== parent.id || prerequisite.reply === "none";
-      }))) {
+    if (dependsOn.length && (!parent || mode === "notify" || reply === "none" || !validPrerequisites(this.store, parent.id, dependsOn))) {
       return refuse("Prerequisites must be existing assignments from this same requester that report back.");
     }
     let sameCall = false;
@@ -305,7 +280,7 @@ export class Runtime {
     if (this.reportDue.size > 0) return "busy";
     const live = this.store.all({ nonTerminal: true });
     if (live.some(n => n.status === "resume" || ((n.status === "running" ||
-      (n.status === "queued" && !n.pausedByCaller && !this.dependencies(n).waiting)) && !this.away(n)))) return "busy";
+      (n.status === "queued" && !n.pausedByCaller && !dependencyState(this.store, n).waiting)) && !this.away(n)))) return "busy";
     if ([...this.turns.keys()].some(id => !live.some(n => n.id === id))) return "busy";
     return live.length > 0 ? "parked" : "idle";
   }
@@ -352,7 +327,7 @@ export class Runtime {
     for (const snapshot of [...live].sort((a, b) => b.depth - a.depth)) {
       const n = this.store.get(snapshot.id);
       if (!n || isTerminal(n)) continue;
-      const dependencies = n.status === "queued" ? this.dependencies(n) : undefined;
+      const dependencies = n.status === "queued" ? dependencyState(this.store, n) : undefined;
       if (dependencies?.failed) {
         this.cancelTree(n, `Prerequisite ${dependencies.failed} did not complete successfully`, "failed", "dependency_failed");
       } else if (n.status === "queued" && !dependencies?.waiting && !n.continuation && !this.away(n) &&
@@ -411,45 +386,11 @@ export class Runtime {
   }
 
   controlQueued(id: string, change: { paused: boolean } | { revision: string }): boolean {
-    const node = this.store.get(id);
-    if (!node?.parentId || node.status !== "queued" || node.executions > 0) return false;
-    let detail: string;
-    if ("paused" in change) {
-      if (Boolean(node.pausedByCaller) === change.paused) return false;
-      node.pausedByCaller = change.paused;
-      detail = change.paused ? "caller paused dispatch" : "caller resumed dispatch";
-    } else {
-      node.callerRevision = clip(change.revision, BRIEF_MAX);
-      detail = "caller revised brief";
-    }
-    this.store.update(node, { kind: "caller_control", at: this.clock.now(), detail });
-    return true;
+    return controlQueued(this.store, this.clock, id, change);
   }
 
   recordRevision(id: string, sourceId: string, state: NonNullable<Assignment["runningRevision"]>["state"]): boolean {
-    const node = this.store.get(id);
-    if (!node?.parentId) return false;
-    const current = node.runningRevision;
-    if (state === "submitted") {
-      if (node.status !== "running" || current?.state === "submitted" || current?.sourceId === sourceId ||
-          this.store.events(id).some(event => event.kind === "caller_control" && event.detail === `revision submitted: ${sourceId}`)) return false;
-    } else if (current?.state !== "submitted" || current.sourceId !== sourceId) return false;
-    const at = this.clock.now();
-    node.runningRevision = { sourceId, state, at };
-    this.store.update(node, { kind: "caller_control", at, detail: `revision ${state}: ${sourceId}` });
-    return true;
-  }
-
-  private dependencies(node: Assignment): { waiting: boolean; failed?: string; readyAt: number } {
-    let waiting = false;
-    let readyAt = 0;
-    for (const id of node.dependsOn ?? []) {
-      const prerequisite = this.store.get(id);
-      if (!prerequisite || (isTerminal(prerequisite) && prerequisite.status !== "completed")) return { waiting: false, failed: id, readyAt };
-      if (!isTerminal(prerequisite)) waiting = true;
-      readyAt = Math.max(readyAt, prerequisite.finishedAt ?? 0);
-    }
-    return { waiting, readyAt };
+    return recordRevision(this.store, this.clock, id, sourceId, state);
   }
 
   private dispatchDue(): void {
@@ -460,7 +401,7 @@ export class Runtime {
       const n = this.store.get(snapshot.id);
       if (!n || (n.status !== "queued" && n.status !== "resume")) continue;
       if (n.status === "queued" && n.pausedByCaller) continue;
-      const dependencies = this.dependencies(n);
+      const dependencies = dependencyState(this.store, n);
       if (dependencies.failed || dependencies.waiting) continue;
       if (n.status === "resume" && n.restart !== "rerun" && !this.resumeReason(n)) {
         n.status = "waiting";

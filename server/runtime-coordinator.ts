@@ -4,7 +4,8 @@ import type { BeginTurnRequest, Coordinator, CoordinatorHost, CoordinatorOptions
 import type { WorkOrigin } from "./peer-provenance.ts";
 import { composeEnvelope, composeQuestion, composeReport, composeResume, composeRootTurn, continuationLine, envelopeNote } from "./runtime/envelope.ts";
 import { handoffLimits } from "./runtime/handoff-limits.ts";
-import { Runtime, sameDependencies } from "./runtime/runtime.ts";
+import { Runtime } from "./runtime/runtime.ts";
+import { sameDependencies } from "./runtime/assignment-control.ts";
 import { importLegacyDelegations, importLegacyHandoffs, type LegacyThreadResolver } from "./runtime/import-legacy.ts";
 import { openRuntimeStore, type RuntimeStore } from "./runtime/store.ts";
 import { personOnly, requesterDecides, withDefault } from "./runtime/questions.ts";

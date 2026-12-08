@@ -1,3 +1,4 @@
+import type { RoomHeldMessage, RoomHold, RoomQueueEntry } from "./room-threads.ts";
 /** The client-visible wire model for tasks, bots, messages and rooms. A field
  * here is one the server emits in every response and SSE frame that carries
  * the shape. */
@@ -896,30 +897,7 @@ export interface WireGroup {
   queue?: RoomQueueEntry[];
 }
 
-export interface RoomQueueEntry {
-  botId: string;
-  threadId: string;
-  state: "running" | "queued";
-  /** 1-based place in that thread's line; `of` counts the whole line. */
-  position: number;
-  of: number;
-  /** Who a queued member waits on: the member running now, else the one speaking (or the one ahead). `busyIn`: where it runs now outside this room, another room's thread (`groupId` set) or a thread of its own; it starts here when that finishes. */
-  waitingForBotId?: string; busyIn?: { groupId?: string; threadId: string };
-  assignmentId?: string;
-}
-
-/** One member's hold in a room: when the person stopped it, and whether the
- * room has already said so (the held line is written once per hold). */
-export interface RoomHold {
-  at: number;
-  noted?: boolean;
-}
-
-/** A room message that reached a member while it was held. */
-export interface RoomHeldMessage {
-  threadId: string;
-  messageId: string;
-}
+export type { RoomHeldMessage, RoomHold, RoomQueueEntry } from "./room-threads.ts";
 
 /** Why a steer-queue entry waits: a shared thread slot, or the bot's room
  * turn (which runs one at a time per bot). */

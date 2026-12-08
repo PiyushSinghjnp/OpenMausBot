@@ -4,105 +4,22 @@
 import type { LiveGeminiSession } from "../../shared/wire";
 import { LIVE_NARRATION_CHECKPOINT_TOOL, LIVE_NARRATION_INTENT_TOOL, LIVE_TYPED_CONTEXT, LIVE_VOICE_CONTEXT_PREFIX, LIVE_VOICE_HISTORY_TOOL, LIVE_VOICE_STATUS_TOOL, LIVE_VOICE_MEMORY_TOOL, LIVE_VOICE_CANCEL_TOOL, LIVE_VOICE_REVISE_TOOL, LIVE_VOICE_PAUSE_TOOL, LIVE_VOICE_RESUME_TOOL } from "../../shared/live-call";
 import { t } from "./i18n";
-import { browserGeminiAudio, type GeminiAudio } from "./live-call-gemini-audio";
+import type { GeminiAudio } from "./live-call-gemini-audio";
+import { MAX_RECONNECTS, GEMINI_ACTIVITY_STUCK_MS, HEARD_QUIET_MS, HEARD_WAIT_MS, NATIVE_RECONNECTS, NATIVE_SETUP_MS, NATIVE_RENEW_RETRY_MS, STABLE_NATIVE_CONNECTION_MS, NARRATION_BOUNDARY_MS, NARRATION_PROGRESS_MS, MAX_NATIVE_SOCKET_QUEUE, MAX_NATIVE_OUTBOX, RECENT_PROVIDER_TOOLS, MAX_NATIVE_TRANSCRIPT, MAX_NATIVE_OUTPUT_TRANSCRIPT, EARS_QUIET_MS } from "./live-call-gemini-protocol";
+import { browserDeps, decodeBase64, detachSocket, goAwayDelay, microphoneInput, NATIVE_PCM, nativeToolResponse, parseMessage, type GeminiSessionDeps, type GeminiSocket, type Outgoing, type ServerMessage, type ToolCall } from "./live-call-gemini-protocol";
+
+export { EARS_QUIET_MS, GEMINI_ACTIVITY_STUCK_MS, decodeBase64, encodeBase64, type GeminiSessionDeps, type GeminiSocket } from "./live-call-gemini-protocol";
 import { LiveNarration } from "./live-call-narration";
 import { FISH_UPDATE_PREFIX, type FishAgentSession, type FishSessionOptions, type FishSessionStarter } from "./live-call-fish";
 
-const MIC_MIME = "audio/pcm;rate=16000";
-/** Gemini ends each connection after about 10 minutes; the call goes on over a new one, this many times at most. */
-const MAX_RECONNECTS = 12;
-/** How long Gemini may stay in ACTIVITY_START with no ACTIVITY_END or reply before we hint to switch Live models. */
-export const GEMINI_ACTIVITY_STUCK_MS = 8_000;
-/** Gemini can call a tool before it sends what it heard; the call waits this long after the last words heard... */
-const HEARD_QUIET_MS = 400;
-/** ...and this long at most, since a call can come without words, e.g. on the bot's update. */
-const HEARD_WAIT_MS = 2_000;
-const NATIVE_RECONNECTS = 5;
-const NATIVE_SETUP_MS = 15_000;
-const NATIVE_RENEW_RETRY_MS = 10_000;
-const STABLE_NATIVE_CONNECTION_MS = 30_000;
-const NARRATION_BOUNDARY_MS = 120;
-const NARRATION_PROGRESS_MS = 20_000;
-const MAX_NATIVE_SOCKET_QUEUE = 64 * 1024;
-const MAX_NATIVE_PLAYBACK_SECONDS = 60;
-const MAX_NATIVE_OUTBOX = 80;
-const RECENT_PROVIDER_TOOLS = 512;
-const MAX_NATIVE_TRANSCRIPT = 2_000;
-const MAX_NATIVE_OUTPUT_TRANSCRIPT = MAX_NATIVE_TRANSCRIPT * 32;
-const NATIVE_PCM = /^audio\/pcm(?:;\s*rate=24000)?$/i;
 const INCOMPLETE_SPEECH = /(?:[,\-–—…]|\b(?:and|or|because|if|but|um+|uh+|matlab|lekin|aur)|(?:और|लेकिन|क्योंकि|मतलब))\s*$/iu;
-/** A session that only hears ends what the person said when Gemini starts its own answer, or after this long without words. */
-export const EARS_QUIET_MS = 2_000;
-
-type ToolCall = { id?: string; name?: string; args?: Record<string, unknown> };
 type SpokenResponse = { segmentId: string; text: string };
 const playback = (audio: GeminiAudio | null) => audio?.playbackPosition?.() ?? { played: 0, speech: 0, queued: 0 };
-type Outgoing = { toolResponse: unknown; callId: string; text: string } | {
-  clientContent: { turns: { role: "user" | "model"; parts: { text: string }[] }[]; turnComplete: boolean };
-  typedRequest?: string;
-};
-
-/** The part of the browser WebSocket a call uses. */
-export interface GeminiSocket {
-  binaryType: string;
-  readyState: number;
-  readonly bufferedAmount?: number;
-  onopen: ((event: unknown) => void) | null;
-  onmessage: ((event: { data: unknown }) => void) | null;
-  onclose: ((event: { code: number; reason?: string }) => void) | null;
-  onerror: ((event: unknown) => void) | null;
-  send(data: string): void;
-  close(code?: number): void;
-}
-
-export interface GeminiSessionDeps {
-  openSocket(url: string): GeminiSocket;
-  audio(native?: boolean, playbackBlocked?: (blocked: boolean) => void): GeminiAudio;
-  activityStuckMs?: number;
-}
-
-const browserDeps: GeminiSessionDeps = {
-  openSocket: (url) => new WebSocket(url) as unknown as GeminiSocket,
-  audio: (native, playbackBlocked) => browserGeminiAudio(24_000, native ? MAX_NATIVE_PLAYBACK_SECONDS : Infinity, playbackBlocked),
-};
-
-type ServerMessage = {
-  setupComplete?: unknown;
-  error?: { code?: number; status?: string };
-  serverContent?: {
-    modelTurn?: { parts?: Array<{ inlineData?: { mimeType?: string; data?: string } }> };
-    inputTranscription?: { text?: string };
-    interimInputTranscription?: { text?: string };
-    outputTranscription?: { text?: string };
-    interactionStatus?: string;
-    interrupted?: boolean;
-    generationComplete?: boolean;
-    turnComplete?: boolean;
-  };
-  toolCall?: { functionCalls?: ToolCall[] };
-  toolCallCancellation?: { ids?: string[] };
-  voiceActivity?: { type?: string; voiceActivityType?: string };
-  goAway?: { timeLeft?: string };
-  sessionResumptionUpdate?: { newHandle?: string; resumable?: boolean };
-};
-
 export function geminiSessionStarter(deps: GeminiSessionDeps = browserDeps): FishSessionStarter<LiveGeminiSession> {
   return (options) => new GeminiLiveSession(options, deps).start();
 }
 
 export const startGeminiLiveSession = geminiSessionStarter();
-
-export function decodeBase64(data: string): ArrayBuffer {
-  const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
-  return bytes.buffer;
-}
-
-export function encodeBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
-  let text = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return btoa(text);
-}
 
 class GeminiLiveSession implements FishAgentSession {
   private readonly options: FishSessionOptions<LiveGeminiSession>;
@@ -280,7 +197,7 @@ class GeminiLiveSession implements FishAgentSession {
     const socket = this.socket;
     this.socket = null;
     if (socket) {
-      this.detach(socket);
+      detachSocket(socket);
       socket.close(1000);
     }
     if (this.audio) this.audio.onIdle = null;
@@ -295,10 +212,6 @@ class GeminiLiveSession implements FishAgentSession {
     this.narrationHeardTail = "";
     this.heard = this.said = "";
     this.outbox = [];
-  }
-
-  private detach(socket: GeminiSocket): void {
-    socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null;
   }
 
   private connect(onSetup: () => void, onEarlyClose: (code: number) => void): void {
@@ -317,7 +230,7 @@ class GeminiLiveSession implements FishAgentSession {
     if (this.options.native) {
       this.nativeSetup = setTimeout(() => {
         if (this.socket !== socket || setUp) return;
-        this.detach(socket);
+        detachSocket(socket);
         socket.close(1000);
         this.socket = null;
         this.linked = false;
@@ -331,7 +244,7 @@ class GeminiLiveSession implements FishAgentSession {
     };
     socket.onmessage = (event) => {
       if (this.socket !== socket || this.ended) return;
-      const message = this.parse(event.data);
+      const message = parseMessage(event.data, this.options.native);
       if (!message) return;
       if (message.setupComplete !== undefined && !setUp) {
         setUp = true;
@@ -349,7 +262,7 @@ class GeminiLiveSession implements FishAgentSession {
     socket.onerror = () => undefined;
     socket.onclose = (event) => {
       if (this.socket !== socket) return;
-      this.detach(socket);
+      detachSocket(socket);
       this.socket = null;
       this.linked = false;
       this.clearNativeSetup();
@@ -465,17 +378,6 @@ class GeminiLiveSession implements FishAgentSession {
   private resetNativeRecovery(): void {
     this.reconnects = 0;
     this.nativeRenewals = 0;
-  }
-
-  private parse(data: unknown): ServerMessage | null {
-    try {
-      if (this.options.native && (typeof data === "string" ? data.length : data instanceof ArrayBuffer ? data.byteLength : Infinity) > 2_000_000) return null;
-      const text = typeof data === "string" ? data : new TextDecoder().decode(data as ArrayBuffer);
-      const message = JSON.parse(text) as unknown;
-      return message && typeof message === "object" ? message as ServerMessage : null;
-    } catch {
-      return null;
-    }
   }
 
   private onMessage(message: ServerMessage): void {
@@ -817,7 +719,7 @@ class GeminiLiveSession implements FishAgentSession {
       return;
     }
     this.nativeCongestionAt = null;
-    this.send({ realtimeInput: { audio: { mimeType: MIC_MIME, data: encodeBase64(pcm) } } });
+    this.send(microphoneInput(pcm));
   }
 
   /** Sent now, or kept for the next connection and, for the bot's words, for when the agent stops speaking. */
@@ -888,8 +790,8 @@ class GeminiLiveSession implements FishAgentSession {
   }
 
   private nativeToolResponse(call: ToolCall, text: string): void {
-    if (!call.id || !call.name) return;
-    this.post({ toolResponse: { functionResponses: [{ id: call.id, name: call.name, scheduling: "WHEN_IDLE", response: { result: text } }] }, callId: call.id, text });
+    const response = nativeToolResponse(call, text);
+    if (response) this.post(response);
   }
 
   private clearNativeSetup(): void {
@@ -1076,10 +978,8 @@ class GeminiLiveSession implements FishAgentSession {
   private handleNativeGoAway(goAway: NonNullable<ServerMessage["goAway"]>): void {
     this.wentAway = true;
     if (this.nativeGoAway) return;
-    const duration = /^(\d+(?:\.\d+)?)s$/.exec(goAway?.timeLeft ?? "");
-    if (!duration) return;
-    const wait = Math.max(0, Number(duration[1]) * 1_000 - 500);
-    this.nativeGoAway = setTimeout(() => this.rotateNativeSocket(), Math.min(wait, 2_147_483_647));
+    const wait = goAwayDelay(goAway?.timeLeft);
+    if (wait !== undefined) this.nativeGoAway = setTimeout(() => this.rotateNativeSocket(), wait);
   }
 
   private clearNativeGoAway(): void {
@@ -1090,7 +990,7 @@ class GeminiLiveSession implements FishAgentSession {
   private rotateNativeSocket(): void {
     const socket = this.socket;
     if (!socket || this.ended) return;
-    this.detach(socket);
+    detachSocket(socket);
     this.socket = null;
     this.linked = false;
     socket.close(1000);

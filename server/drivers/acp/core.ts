@@ -6,10 +6,8 @@ import { type ServerText } from "../../../shared/server-text.ts";
 // `allow`-kind option approves, and option order is never a security contract.
 import { mkdtempSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { answerClientFileRequest } from "./client-file-request.ts"; import { loadUntilReplayQuiet } from "./load-replay.ts";
-import { authorizeVoiceWrite } from "../../live-file-scope.ts";
+import { allowsAcpVoiceEdit, answerClientFileRequest, readAcpImageBlocks } from "./client-file-request.ts"; import { loadUntilReplayQuiet } from "./load-replay.ts";
 import { createHash } from "node:crypto";
 
 import { PROVIDER_CREDENTIAL_ENV, stripControlPlaneEnv, stripCredentialEnv, WORKSPACE_CREDENTIAL_ENV } from "../../config.ts";
@@ -299,14 +297,6 @@ function nextUnkeyedToolId(current: AcpTurn): string {
   return id;
 }
 
-async function readAcpImageBlocks(images: readonly TurnImageInput[]) {
-  return Promise.all(images.map(async (image) => ({
-    type: "image" as const,
-    data: (await readFile(image.path)).toString("base64"),
-    mimeType: image.mime,
-  })));
-}
-
 export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> {
   if (support.sessionScopedApproval && !support.configureSession) {
     throw new Error(`${support.displayName}: sessionScopedApproval needs configureSession to apply each turn's mode`);
@@ -580,14 +570,8 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
           const toolCall = params.toolCall ?? {};
           const isQuestion = String(toolCall.toolCallId ?? "").startsWith("interaction_");
           if (current.turn.voiceWrite && !isQuestion && /^(?:edit|move|delete)$/.test(String(toolCall.kind))) {
-            const locations: unknown[] = Array.isArray(toolCall.locations) ? toolCall.locations.map((location: { path?: unknown }) => location?.path) : [];
-            const raw = toolCall.rawInput;
-            const paths = [...locations, ...[raw?.filePath, raw?.path, raw?.from, raw?.to].filter((path) => path !== undefined)];
-            const reject = optionFor("reject");
-            try {
-              if (!paths.length) throw new Error("No exact destination.");
-              await Promise.all(paths.map((path) => authorizeVoiceWrite(path, cwd, current.turn.voiceWrite!.targets)));
-            } catch {
+            if (!await allowsAcpVoiceEdit(toolCall, cwd, current.turn.voiceWrite.targets)) {
+              const reject = optionFor("reject");
               return send({ jsonrpc: "2.0", id: msg.id, result: reject ? { outcome: { outcome: "selected", optionId: reject } } : cancelled });
             }
             if (session.current !== current) return send({ jsonrpc: "2.0", id: msg.id, result: cancelled });
