@@ -29,3 +29,10 @@ Use the fork-branded `OpenMausBot-Piyush-<version>-setup.exe` checked by this wo
 ## iPhone web app
 
 If the iPhone web app uses the Windows desktop's reachable HTTPS workspace address, it gets the updated renderer from that desktop the next time it opens or reloads. A new renderer has different asset URLs, and the browser revalidates the HTML using its content fingerprint. Keep the existing URL and browser storage to retain pairing. A phone connected to a separately hosted workspace gets its renderer from that server. [Phone web app connection details](phone-web-app.md)
+
+## Qualification
+
+- The real published `v0.1.199` tag (`e096d48b4caade4a6d3283a9eabb271c99c7d23f`) was already integrated. A temporary clone produced and fetched a candidate bundle with both exact parents. The preview of cached unreleased upstream `main` at `0d0b1c1` stopped on conflicts in `server/drivers/acp/core.ts`, `server/drivers/agents-bridge-wire.test.ts` and `server/drivers/agents-catalog-wire.test.ts`.
+- The Windows preview regression suite passed 596 tests and skipped five. Another 27 desktop phone-identity and route fixtures passed. The production-renderer phone web app fixture passed using the packaged Chromium version after the fixture could not start its default browser on this Windows host. The unchanged installer identity and data-format 2 read/write compatibility were checked against `f87519f`. An incompatible upgrade was rejected by the rollback fixture.
+- Workflow syntax, lint, TypeScript, and the renderer build passed. The Windows x64 NSIS build produced a local `0.1.199` installer, `latest.yml`, and a blockmap without publishing. The packaged server and packaged browser smokes passed. The `collect` command verified the fork URL and SHA-512 against the real installer and recorded a SHA-256 of `cb236bd1a693848a22914c6b02908852f79315fd45f9ff1ff7f3d5f0b329814f` for this build. Windows reported the installer as unsigned.
+- GitHub's scheduled run and mention delivery require the workflow on fork `main`. Physical iPhone Safari and an in-place upgrade of the existing installation still require verification.

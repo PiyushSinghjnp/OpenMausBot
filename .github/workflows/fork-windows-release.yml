@@ -72,12 +72,11 @@ jobs:
       - name: Check packaged resources, browser and embedded server
         shell: bash
         run: |
-          resources=release/win-unpacked/resources
+          resources=$(node -p "require('node:path').resolve('release/win-unpacked/resources')")
           node scripts/check-module-scopes.mjs "$resources"
           test -s "$resources/ui/index.html"
           node scripts/smoke-browser-bundle.mjs --resources "$resources"
-          browser=$(node -p "require('node:path').resolve(process.argv[1])" "$resources/browser-engine")
-          OMB_SMOKE_DIST="$resources/server" node scripts/smoke-packaged-server.mjs --browser-bundle "$browser"
+          OMB_SMOKE_DIST="$resources/server" node scripts/smoke-packaged-server.mjs --browser-bundle "$resources/browser-engine"
       - name: Verify staged feed and installer checksums
         env:
           FORK_RELEASE_PLAN: ${{ needs.qualify.outputs.plan }}
@@ -85,7 +84,7 @@ jobs:
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: fork-windows-installer
-          path: fork-release/
+          path: release/fork-release/
           retention-days: 14
           if-no-files-found: error
 
@@ -106,7 +105,7 @@ jobs:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: fork-windows-installer
-          path: fork-release
+          path: release/fork-release
       - name: Create an unpublished draft on the personal fork
         env:
           GH_TOKEN: ${{ github.token }}

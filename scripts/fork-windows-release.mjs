@@ -10,7 +10,7 @@ import { commitSha, compareVersions } from "./fork-upstream-releases.mjs";
 
 const STABLE_FORK_TAG = /^fork-v(\d+\.\d+\.\d+)$/;
 const FORMAT_SOURCE = "server/data-format.ts";
-const ARTIFACTS = "fork-release";
+const ARTIFACTS = join("release", "fork-release");
 const MANIFEST = "fork-release.json";
 const safeTag = (version) => `fork-v${version}`;
 const releaseFiles = (version) => [forkInstaller(version), `${forkInstaller(version)}.blockmap`, "latest.yml"];
@@ -65,7 +65,8 @@ function assertOwnerDispatch() {
 
 function plan(source) {
   const runs = JSON.parse(gh("api", `repos/${FORK_REPOSITORY}/actions/workflows/ci.yml/runs?branch=main&head_sha=${source}&status=success`)).workflow_runs;
-  const run = runs.find((item) => item.head_sha === source && item.conclusion === "success" && ["push", "workflow_dispatch"].includes(item.event));
+  const run = runs.find((item) => item.head_sha === source && item.conclusion === "success"
+    && ["push", "schedule", "workflow_dispatch"].includes(item.event));
   assert(run, "The exact main commit needs a successful CI run before a fork release");
   const { version } = JSON.parse(atCommit(source, "package.json"));
   assert(stableVersion.test(version), "A fork installer requires a stable version");
