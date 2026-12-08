@@ -40,3 +40,18 @@ The OpenCode permission changes apply to voice-owned turns at the engine and ACP
 Gemini 4 Live provides activity-start, activity-end and interruption events with automatic VAD. The branch retains Google’s default detector thresholds. The new dispatch timing handles incomplete phrases locally and leaves ordinary speech independent of the selected model. Gemini 4 Live's native voice instructions govern pace and expression. The older affective-dialog option is unavailable on this model. [Google Live API reference](https://aistudio.google.com/api-reference/live) · [Google Live capabilities](https://aistudio.google.com/docs/live-api/capabilities)
 
 Evidence and verification commands are recorded alongside the [test results](TEST_RESULTS.md), [performance report](PERFORMANCE_REPORT.md) and [security report](SECURITY_AND_RELIABILITY_REPORT.md).
+
+## Fork sync maintenance
+
+In GitHub Actions, run **Fork sync preview** on the fork branch you plan to sync. It fetches the parent repository's default branch and checks the merge. The workflow reports any conflicting paths and leaves both remote branches untouched. A clean preview applies to the two commit IDs reported by the run.
+
+The customized agent-catalog snapshots live in `server/drivers/agents-catalog-goldens/fork/`. Upstream can update its snapshots independently. If an upstream catalog change causes the fork's byte-for-byte check to fail, regenerate and verify the fork snapshots with these PowerShell commands.
+
+```powershell
+$env:UPDATE_AGENTS_CATALOG_GOLDENS = '1'
+pnpm exec vitest run server/drivers/agents-catalog-wire.test.ts server/drivers/agents-bridge-wire.test.ts server/drivers/own-mcp-session-budget.test.ts
+Remove-Item Env:UPDATE_AGENTS_CATALOG_GOLDENS
+pnpm exec vitest run server/drivers/agents-catalog-wire.test.ts server/drivers/agents-bridge-wire.test.ts server/drivers/own-mcp-session-budget.test.ts
+```
+
+Review the generated diff before committing it. Shared source can still conflict when both repositories edit the same code or when either repository moves a file the other changes.

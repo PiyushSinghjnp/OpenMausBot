@@ -7,8 +7,8 @@
 //
 // Every profile pinned there has a bridged twin here, with the same switches
 // and under the same name, so the two manifests read side by side:
-//   agents-catalog-goldens/profiles.json          the turn's whole catalog
-//   agents-catalog-goldens/bridged.profiles.json  what it is listed bridged
+//   agents-catalog-goldens/fork/profiles.json          the turn's whole catalog
+//   agents-catalog-goldens/fork/bridged.profiles.json  what it is listed bridged
 // and bridged.tools-list.json is the fullest bridged list, whole.
 //
 // A bridged list changes whenever the catalog does: a hot tool's bytes are
@@ -31,7 +31,7 @@ import { toolsOffFromEnv } from "../../shared/tool-groups.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PROXY_SOURCE = join(HERE, "agents-proxy.ts");
-const GOLDENS = join(HERE, "agents-catalog-goldens");
+const GOLDENS = join(HERE, "agents-catalog-goldens", "fork");
 const UPDATE = process.env.UPDATE_AGENTS_CATALOG_GOLDENS === "1";
 const BRIDGE_ON = { OMB_AGENTS_TOOL_BRIDGE: "1" };
 

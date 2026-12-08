@@ -29,6 +29,15 @@ export interface LiveCallState {
   error?: string;
 }
 
+export interface LiveCallMessageFields {
+  /** The finished Live call recorded by a call row. */
+  call?: LiveCallRecord;
+  /** The Live call that produced a user request. Replies point at the request through `requestMessageId`. */
+  callId?: string;
+  /** A finalized Gemini conversation turn. The message role identifies the caller or voice model. */
+  voiceTurn?: { callId: string; segmentId: string };
+}
+
 export interface LiveCodexProgressFrame {
   kind: "live.codex.progress";
   callId: string;

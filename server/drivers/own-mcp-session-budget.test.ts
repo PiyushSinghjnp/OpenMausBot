@@ -26,7 +26,7 @@ import { UNKNOWN_LIST_RESERVE } from "./session-tool-budget.ts";
 import { TOOL_LIST_SHARE_ENV } from "../tool-list-share.ts";
 import { acpMcpServers, type AcpMcpServer } from "./turn-mcp.ts";
 
-const GOLDEN = join(dirname(fileURLToPath(import.meta.url)), "agents-catalog-goldens", "antigravity-cli.tools-list.json");
+const GOLDEN = join(dirname(fileURLToPath(import.meta.url)), "agents-catalog-goldens", "fork", "antigravity-cli.tools-list.json");
 const UPDATE = process.env.UPDATE_AGENTS_CATALOG_GOLDENS === "1";
 /** Where the CLI starts leaving out a session's ~80 tools: kept 58,699 bytes on 1.5.17, between 58,700 and 60,600 on 1.5.16. */
 const CLI_DROP_FLOOR = 58_700;

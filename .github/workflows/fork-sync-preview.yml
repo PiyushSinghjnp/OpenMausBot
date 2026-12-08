@@ -1,0 +1,29 @@
+name: Fork sync preview
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    if: github.event.repository.fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch the parent repository and preview the merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          metadata=$(gh api "repos/$GITHUB_REPOSITORY")
+          parent=$(jq -er '.parent.full_name' <<< "$metadata")
+          branch=$(jq -er '.parent.default_branch' <<< "$metadata")
+          [[ "$parent" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
+          git check-ref-format "refs/heads/$branch"
+          git fetch --no-tags -- "https://github.com/$parent.git" "refs/heads/$branch"
+          node scripts/preview-fork-sync.mjs HEAD FETCH_HEAD

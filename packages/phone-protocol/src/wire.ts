@@ -1,4 +1,3 @@
-import type { RoomHeldMessage, RoomHold, RoomQueueEntry } from "./room-threads.ts";
 /** The client-visible wire model for tasks, bots, messages and rooms. A field
  * here is one the server emits in every response and SSE frame that carries
  * the shape. */
@@ -34,7 +33,7 @@ import type { Routine, RoutineRun } from "./routines.ts";
 import type { WebhookAttempt, WebhookTrigger } from "./webhooks.ts";
 import type { PublishedPageCard } from "./published-page.ts";
 import type { InboxItem, InboxTask } from "./inbox.ts";
-import type { BotLiveOverride, LiveCallRecord, LiveCallState, LiveCodexProgressFrame } from "./live-call-wire.ts";
+import type { BotLiveOverride, LiveCallMessageFields, LiveCallState, LiveCodexProgressFrame } from "./live-call-wire.ts";
 import type { TaskClosedBy, TaskCreation, TaskOpenedBy } from "./task-provenance.ts"; import type { RoomThreadCloser, RoomThreadOwner } from "./room-threads.ts";
 import type { CompanionEndpointsSnapshot } from "./responses.ts";
 /** What a team bot's main chat is called, beside each person's own chats. */
@@ -437,7 +436,7 @@ export type CardAnswerer = (
 export const EXCERPT_SUMMARY_HEADER = "Historical excerpts in chronological order; newer corrections override older requests. These excerpts may omit earlier details.";
 
 /** One transcript line, serialized as stored. */
-export interface WireMessage extends ServerTextLine, HelperIntroField, SetupCardFields, WaitLineField, CheckBackLineField, HandoffStatusField, BugReportField, EmailDraftField, DraftBlockField {
+export interface WireMessage extends ServerTextLine, HelperIntroField, SetupCardFields, WaitLineField, CheckBackLineField, HandoffStatusField, BugReportField, EmailDraftField, DraftBlockField, LiveCallMessageFields {
   roomRequest?: { id: string; phase: "request" | "result" };
   id: string;
   role: "bot" | "user";
@@ -488,8 +487,6 @@ export interface WireMessage extends ServerTextLine, HelperIntroField, SetupCard
   automation?: AutomationLine;
   /** Terminal receipt for a bounded multi-bot channel goal. */
   goalRun?: GroupGoalRunCardData;
-  /** call rows (kind "call"): the finished Live call this row records. */
-  call?: LiveCallRecord;
   /** activity messages: tool name + outcome. */
   tool?: WireTool & {
     clipped?: boolean;
@@ -511,12 +508,6 @@ export interface WireMessage extends ServerTextLine, HelperIntroField, SetupCard
   /** A user-role message that arrived through the server's HTTP API
    * ("api"), or a request a person spoke on a Live call ("call"). */
   via?: "api" | "call"; /** A `via: "api"` line sent with a Bot API key its owner marked as acting for them: their request, at the bot's level. */ apiAsOwner?: true;
-  /** A finalized Gemini conversation turn. Its role identifies the caller or the conversational model. */
-  voiceTurn?: { callId: string; segmentId: string };
-  /** The Live call a "call" line was spoken on (LiveCallState.callId). Set
-   * only on user messages with `via: "call"`; a turn's own messages point
-   * at their request through `requestMessageId` instead. */
-  callId?: string;
   /** A user line an external interface relayed through the guarded send
    * route (the Slack worker): nobody typed it in one of this workspace's
    * clients. A Live call never reads it back as what the caller typed. */
@@ -897,7 +888,30 @@ export interface WireGroup {
   queue?: RoomQueueEntry[];
 }
 
-export type { RoomHeldMessage, RoomHold, RoomQueueEntry } from "./room-threads.ts";
+export interface RoomQueueEntry {
+  botId: string;
+  threadId: string;
+  state: "running" | "queued";
+  /** 1-based place in that thread's line; `of` counts the whole line. */
+  position: number;
+  of: number;
+  /** Who a queued member waits on: the member running now, else the one speaking (or the one ahead). `busyIn`: where it runs now outside this room, another room's thread (`groupId` set) or a thread of its own; it starts here when that finishes. */
+  waitingForBotId?: string; busyIn?: { groupId?: string; threadId: string };
+  assignmentId?: string;
+}
+
+/** One member's hold in a room: when the person stopped it, and whether the
+ * room has already said so (the held line is written once per hold). */
+export interface RoomHold {
+  at: number;
+  noted?: boolean;
+}
+
+/** A room message that reached a member while it was held. */
+export interface RoomHeldMessage {
+  threadId: string;
+  messageId: string;
+}
 
 /** Why a steer-queue entry waits: a shared thread slot, or the bot's room
  * turn (which runs one at a time per bot). */

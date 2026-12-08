@@ -15,7 +15,7 @@ import { availableTools, catalogProfileFromEnv } from "./agents-catalog.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PROXY_SOURCE = join(HERE, "agents-proxy.ts");
-const GOLDENS = join(HERE, "agents-catalog-goldens");
+const GOLDENS = join(HERE, "agents-catalog-goldens", "fork");
 const UPDATE = process.env.UPDATE_AGENTS_CATALOG_GOLDENS === "1";
 
 interface Profile {
