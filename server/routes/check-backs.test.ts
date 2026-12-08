@@ -21,7 +21,7 @@ function ctx(path: string, method: string, body?: unknown) {
   return { context, sent };
 }
 
-function setup(refusal: string | null = null, ownerLine?: string, scope?: { id: string; allowsCreate: boolean; allowsCancel: boolean; allowsCancelAll: boolean }) {
+function setup(refusal: string | null = null, ownerLine?: string, scope?: ReturnType<NonNullable<Parameters<typeof createCheckBackToolRoutes>[0]["scopedRequest"]>>) {
   const dir = mkdtempSync(join(tmpdir(), "omb-check-back-routes-"));
   dirs.push(dir);
   const checkBacks = createCheckBacks({ dataDir: dir, now: () => T0, alive: () => true, busy: () => false, line: (record) => `line-${record.id}`, start: async () => {}, log: () => {} });
@@ -59,6 +59,35 @@ describe("checkBackRefusal", () => {
 });
 
 describe("check_back tool route", () => {
+  it("requires the caller's time, purpose and recurrence and refuses to recreate a closed reminder", async () => {
+    const scope = { id: "voice-1", text: "Remind me tomorrow at 9am about the clinic appointment.",
+      priorCreation: undefined as string | undefined, allowsCreate: true, allowsCancel: true, allowsCancelAll: false };
+    const t = setup(null, undefined, scope);
+    expect((await t.call({ when: "tomorrow 10am", note: "clinic appointment" })).status).toBe(409);
+    expect((await t.call({ when: "tomorrow 9am", note: "cancel the lease" })).status).toBe(409);
+    expect((await t.call({ when: "tomorrow 9am", note: "clinic appointment", if: "the patient pays" })).status).toBe(409);
+    expect(t.commits).toEqual([]);
+    expect((await t.call({ when: "tomorrow 9am", note: "clinic appointment" })).status).toBe(201);
+    const [record] = t.checkBacks.list("scout", "t1");
+    expect(record).toMatchObject({ dueAt: Date.UTC(2026, 10, 20, 14), note: "Remind me about the clinic appointment.", zone: "America/New_York" });
+    expect((await t.call({ when: "tomorrow 9am", note: "Cancel the clinic appointment" })).status).toBe(201);
+    expect(t.checkBacks.get(record!.id)?.note).toBe("Remind me about the clinic appointment.");
+    scope.priorCreation = record!.id;
+    expect((await t.call({ when: "9am tomorrow", note: "clinic appointment" })).status).toBe(201);
+    expect(t.checkBacks.list("scout", "t1")).toHaveLength(1);
+    scope.text = "Cancel the airport reminder.";
+    expect((await t.call({ cancel: record!.id })).status).toBe(409);
+    scope.text = "Cancel the clinic appointment reminder.";
+    expect((await t.call({ cancel: record!.id })).status).toBe(200);
+    scope.text = "Remind me tomorrow at 9am about the clinic appointment.";
+    expect((await t.call({ when: "tomorrow 9am", note: "clinic appointment" })).status).toBe(409);
+    expect(t.checkBacks.list("scout", "t1")).toEqual([]);
+    scope.text = "Every day at 9am remind me about the clinic appointment.";
+    expect((await t.call({ when: "9am", note: "clinic appointment" })).body?.error).toContain("recurrence");
+    scope.text = "Remind me at 9am UTC about the clinic appointment.";
+    expect((await t.call({ when: "9am", note: "clinic appointment" })).body?.error).toContain("timezone");
+  });
+
   it("reads an authorized voice schedule back, deduplicates identical retries, and gates cancelling all", async () => {
     const t = setup(null, undefined, { id: "voice-1", allowsCreate: true, allowsCancel: true, allowsCancelAll: false });
     expect((await t.call({ when: "in 10 minutes", note: "synthetic reminder" })).status).toBe(201);

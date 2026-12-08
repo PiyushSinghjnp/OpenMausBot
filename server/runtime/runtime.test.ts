@@ -76,9 +76,8 @@ const toBot = (botId: string, parentId: string, brief = `Build it, ${botId}`, pa
 });
 
 interface World { store: RuntimeStore; runner: Fake; clock: FakeClock; runtime: Runtime; logs: string[]; limits: Partial<Limits> }
-function world(script?: Script, limits: Partial<Limits> = {}, store = openRuntimeStore(":memory:"), ports: Pick<TurnRunner, "outward"> = {}): World {
-  const runner = fakeRunner(script);
-  if (ports.outward) runner.outward = ports.outward;
+function world(script?: Script, limits: Partial<Limits> = {}, store = openRuntimeStore(":memory:"), ports: Pick<TurnRunner, "outward" | "verifiesEffect"> = {}): World {
+  const runner = Object.assign(fakeRunner(script), ports);
   const clock = fakeClock();
   const logs: string[] = [];
   const runtime = new Runtime(store, runner, { clock, limits, log: line => logs.push(line) });
@@ -90,6 +89,22 @@ type EnqueueResult = ReturnType<Runtime["enqueue"]>;
 const invariants = (w: World) => expect(checkInvariants(w.store, w.runner.live())).toEqual([]);
 
 describe("Runtime: one tree, one lane", () => {
+  it("dispatches a verified dependency only when the prerequisite has real runtime evidence", async () => {
+    const receipts = new Set<string>();
+    const w = world(undefined, {}, undefined, { verifiesEffect: a => receipts.has(a.id) });
+    const root = w.runtime.begin(beginReq());
+    const verified = ok(w.runtime.enqueue(toBot("verified", root.id)));
+    const reported = ok(w.runtime.enqueue(toBot("reported", root.id)));
+    const ready = ok(w.runtime.enqueue(toBot("use-artifact", root.id, "Use the verified artifact", { dependsOn: [`verified:${verified.id}`] })));
+    const blocked = ok(w.runtime.enqueue(toBot("use-unverified", root.id, "Use the unverified artifact", { dependsOn: [`verified:${reported.id}`] })));
+    receipts.add(verified.id);
+    w.runtime.end(root.id, { ok: true, text: "Wait for the workers" });
+    for (let round = 0; round < 5; round++) { w.runtime.tick(); await flush(); }
+    expect(w.runner.runs.map(({ a }) => a.id)).toContain(ready.id);
+    expect(w.runner.runs.map(({ a }) => a.id)).not.toContain(blocked.id);
+    expect(w.store.get(blocked.id)).toMatchObject({ status: "failed", outcome: "dependency_failed", outcomeDetail: expect.stringContaining("no verified external effect") });
+  });
+
   it("restores a dependency graph and dispatches independent work first", async () => {
     const w = world();
     const root = w.runtime.begin(beginReq());

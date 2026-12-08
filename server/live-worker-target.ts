@@ -1,8 +1,9 @@
 export interface LiveWorkerTarget {
   workerId: string;
-  ordinal: number;
+  ordinal?: number;
   name?: string;
   title?: string;
+  objective?: string;
 }
 
 export type LiveWorkerAction = "cancel" | "revise" | "pause" | "resume";
@@ -56,7 +57,8 @@ export function resolveLiveWorker<T extends LiveWorkerTarget>(
     if (phrase.endsWith(` ${noun}`)) withoutNoun.add(phrase.slice(0, -(noun.length + 1)));
   }
   const selected = workers.filter((worker) => {
-    const aliases = [worker.workerId, worker.name, worker.title].flatMap((label) => label ? [normalized(label)] : []);
+    const aliases = [worker.workerId, worker.name, worker.title, worker.objective].flatMap((label) => label ? [normalized(label)] : []);
+    if (worker.ordinal === undefined) return [...withoutNoun].some((value) => aliases.includes(value));
     const ord = String(worker.ordinal);
     const compares = new Set([...aliases, ord, ...(spokenOrdinals.get(worker.ordinal) ?? [])]);
     return [...withoutNoun].some((value) => compares.has(value) || value.match(/^(\d+)(?:st|nd|rd|th)$/u)?.[1] === ord);

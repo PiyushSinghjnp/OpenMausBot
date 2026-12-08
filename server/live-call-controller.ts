@@ -13,7 +13,7 @@ import { LIVE_CODEX_REFUSAL, LIVE_CUSTOM_REFUSAL } from "./live-access.ts";
 import { redactSecretsInText, scrubHeldSecrets } from "./redact.ts";
 import type { RequestAuth } from "./request-auth.ts";
 import type { Message, StoreChange } from "./store.ts";
-import { spokenExecutionOutcome } from "./live-execution-receipts.ts";
+import { nativeWorkUpdate } from "./live-work-result.ts";
 import { narrationCheckpointSchema } from "./live-narration-checkpoints.ts";
 
 import { NativeLiveCall, rememberNativeId } from "./live-call-native.ts";
@@ -619,7 +619,7 @@ export class LiveCallController {
     if (activity === "idle") call.workStartedAt = null;
     if (was === "idle" || activity !== "idle" || call.goodbye) return;
     this.forgetUnqueued(call);
-    if (call.native && this.deps.runtimeOutcome) {
+    if (call.native && this.deps.runtimeResult) {
       this.native.reconcileNativeWork(call);
       return;
     }
@@ -778,20 +778,15 @@ export class LiveCallController {
       return;
     }
     if (call.native) {
-      if (work.some(({ messageId }) => messageId && this.deps.runtimeOutcome?.({ auth: call.auth, ...call.state, requestId: messageId }))) {
-        this.native.reconcileNativeWork(call);
-        return;
+      if (forCall) {
+        this.native.reconcileNativeWork(call, message, batch);
+      } else {
+        call.stats.replies += 1;
+        this.append(call, "commentary", nativeWorkUpdate({ status: message.turnSucceeded ? "completed" : "failed",
+          reportedResult: message.text }, [], call.state.botId), null);
+        settle();
       }
-      for (const task of work) {
-        task.status = message.turnSucceeded ? "completed" : "failed";
-        call.pendingCall.delete(task.taskId);
-      }
-      settle();
       call.spokenAnswers.add(message.id);
-      call.stats.replies += 1;
-      const effects = work.flatMap(({ messageId }) => messageId ? this.native.effects(call, messageId) : []);
-      const update = spokenExecutionOutcome(message.turnSucceeded === true, effects);
-      this.append(call, "commentary", update, null);
       return;
     }
     const lead = !forCall && typed !== undefined ? [LIVE_COPY.typedAnswerLead(typed)] : [];
@@ -902,7 +897,8 @@ export class LiveCallController {
       });
       return;
     }
-    this.command(call, { type: `session.${kind}.append`, delegation_id: delegationId, content: clampAppend(content) });
+    this.command(call, { type: `session.${kind}.append`, delegation_id: delegationId,
+      content: call.native && kind === "commentary" ? content.slice(0, 2_000) : clampAppend(content) });
   }
 
   private command(call: Call, event: Record<string, unknown>): boolean {

@@ -5,6 +5,7 @@ import type { RequestAuth } from "../request-auth.ts";
 import { parseWhen, validZone, wallClockLabel, WHEN_HELP } from "../host/check-back-time.ts";
 import { checkBackList, CONDITION_MAX, NOTE_MAX, type CheckBackRecord, type CheckBacks } from "../host/check-backs.ts";
 import type { WorkOrigin } from "../peer-provenance.ts";
+import { identifyLiveCheckBack, verifyLiveCheckBack } from "../live-check-back-intent.ts";
 import { refusalText } from "../user-errors.ts";
 import { PASS, type RouteHandler } from "./table.ts";
 
@@ -53,7 +54,7 @@ export interface CheckBackToolDeps {
   readBody(): Promise<unknown>;
   now?: () => number;
   committed?(action: "created" | "cancelled", record: CheckBackRecord): void;
-  scopedRequest?(): { id: string; allowsCancelAll: boolean; allowsCreate: boolean; allowsCancel: boolean } | undefined;
+  scopedRequest?(): { id: string; text?: string; priorCreation?: string; allowsCancelAll: boolean; allowsCreate: boolean; allowsCancel: boolean } | undefined;
 }
 
 /** The check_back tool: set one (when + note), cancel one (cancel: id or "all"), or list them (neither). */
@@ -78,8 +79,12 @@ export function createCheckBackToolRoutes(deps: CheckBackToolDeps): RouteHandler
     const scope = deps.scopedRequest?.();
     if (body.cancel !== undefined) {
       if (scope && (!scope.allowsCancel || body.cancel.trim() === "all" && !scope.allowsCancelAll)) return json(res, 403, { error: "The caller did not authorize cancelling those check-backs." });
+      if (scope?.text && body.cancel.trim() !== "all" && identifyLiveCheckBack(scope.text, pending()) !== body.cancel.trim()) {
+        return json(res, 409, { error: "The requested cancellation did not match one pending check-back. Ask the caller which reminder to stop." });
+      }
       const ids = body.cancel.trim() === "all" ? pending().map((record) => record.id) : [body.cancel.trim()];
       const mine = new Set(pending().map((record) => record.id));
+      deps.requireActive();
       const stopped = ids.flatMap((one) => {
         const record = mine.has(one) ? deps.checkBacks.cancel(one) : null;
         if (!record || pending().some(({ id }) => id === one)) return [];
@@ -97,11 +102,19 @@ export function createCheckBackToolRoutes(deps: CheckBackToolDeps): RouteHandler
     const when = parseWhen(body.when, at, zone);
     if (!when.ok) return json(res, 400, { error: when.error });
     const condition = body.if?.replace(/\s+/g, " ").trim();
-    const requestKey = scope ? createHash("sha256").update(JSON.stringify([scope.id, body.when.trim(), zone, note, condition])).digest("hex") : undefined;
-    const created = deps.checkBacks.create({ botId, threadId, note, ...(condition ? { condition } : {}), dueAt: when.at, zone, origin: deps.origin(), ownerLine: deps.ownerLine?.(), requestKey });
+    const verified = scope?.text ? verifyLiveCheckBack({ request: scope.text, when: body.when, note, condition, zone, now: at }) : undefined;
+    if (verified && "error" in verified) return json(res, 409, { error: verified.error });
+    if (scope?.priorCreation && !pending().some(({ id }) => id === scope.priorCreation)) {
+      return json(res, 409, { error: "This request already created a check-back that is no longer pending. A fresh caller request is required to create another." });
+    }
+    const requestKey = scope ? createHash("sha256").update(JSON.stringify(verified ? [scope.id, zone, verified.purpose] : [scope.id, body.when.trim(), zone, note, condition])).digest("hex") : undefined;
+    const authorizedNote = verified?.purpose ?? note;
+    deps.requireActive();
+    const created = deps.checkBacks.create({ botId, threadId, note: authorizedNote, ...(condition ? { condition } : {}), dueAt: verified?.dueAt ?? when.at, zone, origin: deps.origin(), ownerLine: deps.ownerLine?.(), requestKey });
     if (!created.ok) return json(res, 409, { error: created.error });
     const stored = pending().find(({ id }) => id === created.record.id);
-    if (!stored || stored.dueAt !== created.record.dueAt || stored.zone !== zone || stored.note !== note.slice(0, NOTE_MAX)) {
+    if (!stored || stored.botId !== botId || stored.threadId !== threadId || stored.dueAt !== created.record.dueAt ||
+        stored.zone !== zone || stored.note !== authorizedNote.slice(0, NOTE_MAX) || stored.condition !== (condition?.slice(0, CONDITION_MAX) || undefined)) {
       return json(res, 409, { error: "The check-back outcome could not be verified. List the pending check-backs before retrying." });
     }
     deps.committed?.("created", stored);

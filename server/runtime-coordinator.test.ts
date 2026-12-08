@@ -1168,6 +1168,16 @@ describe("RuntimeCoordinator: one stopped hand-off, and the rest of its teammate
     expect(w.coordinator.node("gen-2")?.status).not.toBe("cancelled");
   });
 
+  it("keeps a voice-stopped objective from being restarted and still admits unrelated work on the same bot", () => {
+    const w = world(holdAll);
+    begun(w, chief, "voice-root", "Study both sources", { voiceRequestId: "voice-request" });
+    const first = send(w, chief, "voice-root", undefined, builder, "Summarize source A").node;
+    expect(w.coordinator.stopHandoff(first.id)).toBe("stopped");
+    expect(() => send(w, chief, "voice-root", undefined, tester, "Summarize source A", { rework: true })).toThrow(/stopped this teammate/);
+    expect(send(w, chief, "voice-root", undefined, builder, "Summarize source B").node).toMatchObject({ status: "queued" });
+    expect(w.coordinator.node("voice-root")?.status).toBe("source");
+  });
+
   it("holds only against the request it stopped, never another open request in the same words", () => {
     const w = world(holdAll);
     const { node: first } = send(w, chief, "gen-1", undefined, builder, "Build it");

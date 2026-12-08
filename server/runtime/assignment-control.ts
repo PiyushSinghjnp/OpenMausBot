@@ -38,12 +38,18 @@ export function recordRevision(store: RuntimeStore, clock: Clock, id: string, so
   return true;
 }
 
-export function dependencyState(store: RuntimeStore, node: Assignment): { waiting: boolean; failed?: string; readyAt: number } {
+export function prerequisiteId(reference: string): string {
+  return reference.replace(/^verified:/u, "");
+}
+
+export function dependencyState(store: RuntimeStore, node: Assignment, verify?: (assignment: Assignment) => boolean): { waiting: boolean; failed?: string; readyAt: number } {
   let waiting = false;
   let readyAt = 0;
-  for (const id of node.dependsOn ?? []) {
+  for (const reference of node.dependsOn ?? []) {
+    const id = prerequisiteId(reference);
     const prerequisite = store.get(id);
     if (!prerequisite || (isTerminal(prerequisite) && prerequisite.status !== "completed")) return { waiting: false, failed: id, readyAt };
+    if (reference !== id && prerequisite.status === "completed" && !verify?.(prerequisite)) return { waiting: false, failed: reference, readyAt };
     if (!isTerminal(prerequisite)) waiting = true;
     readyAt = Math.max(readyAt, prerequisite.finishedAt ?? 0);
   }
@@ -51,8 +57,8 @@ export function dependencyState(store: RuntimeStore, node: Assignment): { waitin
 }
 
 export function validPrerequisites(store: RuntimeStore, parentId: string, ids: readonly string[]): boolean {
-  return ids.every(id => {
-    const prerequisite = store.get(id);
+  return ids.every(reference => {
+    const prerequisite = store.get(prerequisiteId(reference));
     return prerequisite?.parentId === parentId && prerequisite.reply !== "none";
   });
 }

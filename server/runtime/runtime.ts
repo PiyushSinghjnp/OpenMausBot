@@ -280,7 +280,7 @@ export class Runtime {
     if (this.reportDue.size > 0) return "busy";
     const live = this.store.all({ nonTerminal: true });
     if (live.some(n => n.status === "resume" || ((n.status === "running" ||
-      (n.status === "queued" && !n.pausedByCaller && !dependencyState(this.store, n).waiting)) && !this.away(n)))) return "busy";
+      (n.status === "queued" && !n.pausedByCaller && !dependencyState(this.store, n, this.runner.verifiesEffect).waiting)) && !this.away(n)))) return "busy";
     if ([...this.turns.keys()].some(id => !live.some(n => n.id === id))) return "busy";
     return live.length > 0 ? "parked" : "idle";
   }
@@ -327,9 +327,9 @@ export class Runtime {
     for (const snapshot of [...live].sort((a, b) => b.depth - a.depth)) {
       const n = this.store.get(snapshot.id);
       if (!n || isTerminal(n)) continue;
-      const dependencies = n.status === "queued" ? dependencyState(this.store, n) : undefined;
+      const dependencies = n.status === "queued" ? dependencyState(this.store, n, this.runner.verifiesEffect) : undefined;
       if (dependencies?.failed) {
-        this.cancelTree(n, `Prerequisite ${dependencies.failed} did not complete successfully`, "failed", "dependency_failed");
+        this.cancelTree(n, dependencies.failed.startsWith("verified:") ? `Prerequisite ${dependencies.failed.slice(9)} has no verified external effect` : `Prerequisite ${dependencies.failed} did not complete successfully`, "failed", "dependency_failed");
       } else if (n.status === "queued" && !dependencies?.waiting && !n.continuation && !this.away(n) &&
         now - Math.max(this.since(n.lastActivityAt), dependencies?.readyAt ?? 0, this.heldAway.get(n.id) ?? 0) > this.limits.queueMs) {
         this.cancelTree(n, n.executions > 0 ? "not resumed" : "never started", "failed", "expired");
@@ -401,7 +401,7 @@ export class Runtime {
       const n = this.store.get(snapshot.id);
       if (!n || (n.status !== "queued" && n.status !== "resume")) continue;
       if (n.status === "queued" && n.pausedByCaller) continue;
-      const dependencies = dependencyState(this.store, n);
+      const dependencies = dependencyState(this.store, n, this.runner.verifiesEffect);
       if (dependencies.failed || dependencies.waiting) continue;
       if (n.status === "resume" && n.restart !== "rerun" && !this.resumeReason(n)) {
         n.status = "waiting";

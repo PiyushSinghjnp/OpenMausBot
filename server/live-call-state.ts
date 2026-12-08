@@ -3,6 +3,7 @@ import type { LiveCallRecord, LiveCallState, LiveClient, LiveCodexProgressFrame,
 import type { LiveExecutionEffect, LiveReceiptScope } from "./live-execution-receipts.ts";
 import { LiveSessionError, type LiveEndpoint, type LiveVoiceModels } from "./live-call.ts";
 import type { LiveWorkerAction } from "./live-worker-target.ts";
+import type { LiveWorkResult } from "./live-work-result.ts";
 import type { RequestAuth } from "./request-auth.ts";
 import type { Message, StoreChange } from "./store.ts";
 
@@ -46,12 +47,12 @@ export interface LiveCallDeps {
   recordVoice?(input: { auth: RequestAuth; botId: string; threadId: string; callId: string; segmentId: string; role: "user" | "bot"; text: string }): string | undefined;
   recentVoiceHistory?(threadId: string): readonly { role: "user" | "assistant"; text: string }[];
   verifiedEffects?(scope: LiveReceiptScope): readonly LiveExecutionEffect[];
-  runtimeOutcome?(input: { auth: RequestAuth; botId: string; threadId: string; requestId: string }): "running" | "completed" | "failed" | "cancelled" | undefined;
+  runtimeResult?(input: { auth: RequestAuth; botId: string; threadId: string; requestId: string }): LiveWorkResult | undefined;
   scopedTasks?(input: { auth: RequestAuth; botId: string; threadId: string; taskId?: string; workerId?: string; workerRef?: string }): unknown;
   cancelVoiceTask?(input: { auth: RequestAuth; botId: string; threadId: string; taskId: string; queued: boolean }): Promise<string>;
   reviseVoiceTask?(input: { auth: RequestAuth; botId: string; threadId: string; taskId: string; text: string }): Promise<string>;
   controlVoiceWorker?(input: { auth: RequestAuth; botId: string; threadId: string; taskId?: string; workerId?: string; action: LiveWorkerAction; text: string; sourceId: string }): Promise<string | undefined>;
-  recallVoice?(input: { auth: RequestAuth; botId: string; threadId: string; terms: string }): unknown;
+  recallVoice?(input: { auth: RequestAuth; botId: string; threadId: string; terms: string; includeHistory: boolean }): unknown;
   narrationCheckpoints?: ReturnType<typeof import("./live-narration-checkpoints.ts").createLiveNarrationCheckpoints>;
   voiceScopeRefusal?(input: { auth: RequestAuth; botId: string; threadId: string; text: string }): Promise<string | null>;
   voiceModels?(botId: string, threadId: string): LiveVoiceModels;

@@ -316,7 +316,7 @@ export class RuntimeCoordinator implements Coordinator {
     const reply: Reply = wanted === "none" ? "none" : root.reply === "poll" ? "poll" : wanted;
     // Same rule as the runtime's admit: only a reply that would wait on the ancestor's completion closes a wait cycle.
     if (!answersSender(parent, mode, target) && reply === "resume" && (own ? lineage.slice(0, -1) : lineage).some(n => ancestorOf(address(n), target))) throw new Error(ANCESTOR);
-    if (this.stoppedFor(root, target.botId)) throw new Error(STOPPED_AGAIN);
+    if (this.stoppedFor(root, target.botId, brief)) throw new Error(STOPPED_AGAIN);
     const siblings = this.store.children(parent.id);
     const dependsOn = [...new Set(options.dependsOn)];
     const existing = siblings.findLast(c => c.assignee.botId === target.botId && c.assignee.destination.groupId === target.groupId && c.brief === brief && c.mode === mode
@@ -573,7 +573,11 @@ export class RuntimeCoordinator implements Coordinator {
   }
 
   /** Work for `root`'s request was stopped for `botId`, and this request is not one the person made after that stop. */
-  private stoppedFor(root: Assignment, botId: string): boolean {
+  private stoppedFor(root: Assignment, botId: string, brief: string): boolean {
+    if (root.voiceRequestId) {
+      return this.store.all({ rootId: root.id }).some(row => row.cancelledByCaller && row.status === "cancelled" &&
+        (row.brief.trim().toLowerCase() === brief.trim().toLowerCase() || sameRequest(row.brief, brief)));
+    }
     const request = requestKey(root);
     const now = this.now();
     return this.stops.some(stop => stop.bots.has(botId) && now - stop.at <= STOP_MEMORY_MS
@@ -697,6 +701,11 @@ export class RuntimeCoordinator implements Coordinator {
   private runner(): TurnRunner {
     const host = this.host;
     return {
+      verifiesEffect: a => {
+        const root = this.store.get(a.rootId);
+        try { return Boolean(root && host.verifiesEffect?.(this.project(a), this.project(root))); }
+        catch { return false; }
+      },
       validate: (a, parent) => host.validate(view(a, parent), parent && this.project(parent)),
       canStart: a => {
         const node = this.project(a);

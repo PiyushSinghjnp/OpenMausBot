@@ -334,6 +334,8 @@ export interface EnvelopeNames {
 
 /** What the runtime needs from the server. No method may throw into the runtime: a throw is logged and read as "not now". */
 export interface TurnRunner {
+  /** Whether persisted runtime evidence verifies an external effect of the finished assignment. */
+  verifiesEffect?(assignment: Assignment): boolean;
   /** Recheck addresses and routes right before every dispatch. A string
    * refuses the assignment with that reason. */
   validate(a: Assignment, parent?: Assignment): string | undefined;

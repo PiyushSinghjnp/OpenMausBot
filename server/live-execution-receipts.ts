@@ -9,10 +9,11 @@ const identity = z.object({
   requestId: z.string().min(1).max(200),
 }).strict();
 const effect = z.object({
-  kind: z.enum(["check-back", "routine", "app-event", "webhook", "file", "email"]),
-  operation: z.enum(["created", "changed", "paused", "resumed", "cancelled", "written", "accepted-by-mail-server", "draft-saved"]),
+  kind: z.enum(["check-back", "routine", "app-event", "webhook", "file", "email", "attachment"]),
+  operation: z.enum(["created", "changed", "paused", "resumed", "cancelled", "written", "accepted-by-mail-server", "draft-saved", "attached"]),
   effectId: z.string().min(1).max(1_024), toolCallId: z.string().min(1).max(200),
-  schedule: z.string().max(500).optional(), timezone: z.string().max(120).optional(),
+  workerId: z.string().min(1).max(200).optional(),
+  schedule: z.string().max(500).optional(), timezone: z.string().max(120).optional(), purpose: z.string().max(500).optional(),
   accepted: z.number().int().nonnegative().optional(), rejected: z.number().int().nonnegative().optional(),
 }).strict();
 
@@ -44,7 +45,7 @@ export function createLiveExecutionReceipts(dataDir: string) {
       const value = effect.parse(verified);
       const history = read(path);
       const effects = history.find((row) => matches(row.scope, scope))?.effects ?? [];
-      if (effects.some((one) => one.toolCallId === value.toolCallId && one.effectId === value.effectId)) return;
+      if (effects.some((one) => one.toolCallId === value.toolCallId && one.effectId === value.effectId && one.workerId === value.workerId)) return;
       mkdirSync(root, { recursive: true, mode: 0o700 });
       writeFileAtomic(path, JSON.stringify([...history.filter((row) => !matches(row.scope, scope)).slice(-99),
         { scope, effects: [...effects.slice(-15), value] }]), { mode: 0o600 });

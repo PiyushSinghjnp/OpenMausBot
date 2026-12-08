@@ -773,7 +773,8 @@ describe("LiveCallController lifecycle", () => {
 
     it("keeps the native task open through an idle chat and reports the coordinator's failure once", async () => {
       let state: "running" | "failed" = "running";
-      const t = gemini({ runtimeOutcome: () => state, recordVoice: ({ segmentId }) => `row-${segmentId}` });
+      const t = gemini({ runtimeResult: () => ({ status: state, reportedResult: state === "failed" ? "The provider timed out." : undefined }),
+        recordVoice: ({ segmentId }) => `row-${segmentId}` });
       t.settings.endpoint = { ...GEMINI, model: "gemini-4-live" };
       await t.controller.start({ auth: owner, ...BOT, client: "web", nativeGemini: true });
       try {
@@ -793,7 +794,34 @@ describe("LiveCallController lifecycle", () => {
         t.controller.runtimeChanged(BOT.threadId);
         t.controller.runtimeChanged(BOT.threadId);
         await vi.advanceTimersByTimeAsync(0);
-        expect(await commentary()).toEqual([expect.objectContaining({ content: expect.stringContaining("did not complete") })]);
+        expect(await commentary()).toEqual([expect.objectContaining({ content: expect.stringContaining("The provider timed out.") })]);
+      } finally { await t.controller.shutdown(); }
+    });
+
+    it("speaks the coordinator's useful answer once and leaves interim prose in chat", async () => {
+      let state: "running" | "completed" = "running";
+      const t = gemini({ runtimeResult: () => ({ status: state, reportedResult: state === "completed"
+        ? "The sample mean is 14.25. The weighted estimate is 15.1." : undefined }),
+        recordVoice: ({ segmentId }) => `row-${segmentId}` });
+      t.settings.endpoint = { ...GEMINI, model: "gemini-4-live" };
+      await t.controller.start({ auth: owner, ...BOT, client: "web", nativeGemini: true });
+      try {
+        const relay = t.relay();
+        relay.receive([{ type: "connected" }, { type: "heard", segmentId: "task", text: "Compare the two estimates.", startMs: 0, endMs: 1 },
+          { type: "delegate", id: "voice-tool-0", segmentId: "task", atMs: 2 }]);
+        await vi.advanceTimersByTimeAsync(0);
+        t.patch({ id: "interim", requestMessageId: "m1", text: "I assigned the work.", turnTerminal: true, turnSucceeded: true });
+        await vi.advanceTimersByTimeAsync(0);
+        state = "completed";
+        t.controller.runtimeChanged(BOT.threadId);
+        t.patch({ id: "final", requestMessageId: "m1", text: "The sample mean is 14.25.", turnTerminal: true, turnSucceeded: true });
+        t.controller.runtimeChanged(BOT.threadId);
+        await vi.advanceTimersByTimeAsync(0);
+        const updates = (await relay.poll(0)).commands.filter(command => command.type === "append" && command.kind === "commentary");
+        expect(updates).toEqual([expect.objectContaining({ content: expect.stringContaining("The weighted estimate is 15.1") })]);
+        expect(JSON.stringify(updates)).not.toContain("I assigned");
+        expect(JSON.stringify(updates)).toContain("No external action was verified");
+        expect(t.deps.send).toHaveBeenCalledOnce();
       } finally { await t.controller.shutdown(); }
     });
 

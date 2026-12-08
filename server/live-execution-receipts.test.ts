@@ -6,6 +6,10 @@ import { createLiveExecutionReceipts, spokenExecutionOutcome } from "./live-exec
 import { authorizeVoiceWrite, spokenPaths, voiceDestinationRefusal } from "./live-file-scope.ts";
 import { allowsAcpVoiceEdit, answerClientFileRequest } from "./drivers/acp/client-file-request.ts";
 import { createLiveNarrationCheckpoints, narrationCheckpointSchema } from "./live-narration-checkpoints.ts";
+import { createLiveWorkerReferences } from "./live-worker-references.ts";
+import { wantsManagedMarkdown } from "./live-artifact.ts";
+import { createLiveWorkerEffectVerifier } from "./host/live-host.ts";
+import type { Message } from "./store.ts";
 
 const scope = { user: "caller", botId: "bot", threadId: "thread", requestId: "request" };
 let fixture: string;
@@ -24,6 +28,47 @@ it("persists one verified effect through restart and rejects reads under differe
   expect(spokenExecutionOutcome(false, verified)).toContain("partial completion");
   expect(spokenExecutionOutcome(true, verified)).toContain("Asia/Kolkata");
   expect(spokenExecutionOutcome(true, [])).toContain("No external action was verified");
+});
+
+it("keeps spoken worker references across restarts, removals and visibility changes", () => {
+  const references = createLiveWorkerReferences(fixture);
+  expect([...references(scope, ["a", "b"])]).toEqual([["a", 1], ["b", 2]]);
+  const restarted = createLiveWorkerReferences(fixture);
+  expect(restarted(scope, ["b", "c"]).get("b")).toBe(2);
+  expect(restarted(scope, ["b", "c"]).get("c")).toBe(3);
+  expect(restarted(scope, ["c", "a"]).get("a")).toBe(1);
+  for (const key of ["user", "botId", "threadId"] as const) {
+    expect(restarted({ ...scope, [key]: "other" }, ["c"]).get("c")).toBe(1);
+  }
+});
+
+it("requires a real worker receipt under the canonical caller and request before releasing verified work", () => {
+  const root = { id: "root", threadId: scope.threadId, botId: scope.botId, voiceRequestId: scope.requestId };
+  const worker = { id: "worker-a", rootId: root.id, status: "completed" } as const;
+  const sender = { id: scope.user, name: "Caller" };
+  const source: Message = { id: "spoken", at: 1, kind: "text", role: "user", voiceTurn: { callId: "live", segmentId: "s0" }, sender };
+  const request: Message = { id: scope.requestId, at: 2, kind: "text", role: "user", via: "call", callId: "live", replyToId: source.id,
+    sendId: "voice-live-spoken", sender };
+  const verifier = createLiveWorkerEffectVerifier({ activePath: id => id === scope.threadId ? [source, request] : [] }, fixture);
+  const store = createLiveExecutionReceipts(fixture);
+  const effect = { kind: "attachment", operation: "attached", effectId: "attachment-a", toolCallId: "tool-a" } as const;
+  store.record(scope, effect);
+  store.record({ ...scope, user: "another-user" }, { ...effect, workerId: worker.id });
+  expect(verifier(worker, root)).toBe(false);
+  store.record(scope, { ...effect, workerId: worker.id });
+  expect(verifier(worker, root)).toBe(true);
+  expect(verifier({ ...worker, id: "worker-b" }, root)).toBe(false);
+  expect(verifier(worker, { ...root, botId: "another-bot" })).toBe(false);
+  expect(verifier(worker, { ...root, threadId: "another-thread" })).toBe(false);
+});
+
+it("recognizes a managed document request without granting a guessed path or format", () => {
+  expect(wantsManagedMarkdown("Prepare a report about river drainage.")).toBe(true);
+  expect(wantsManagedMarkdown("Write these notes as an attachment.")).toBe(true);
+  expect(wantsManagedMarkdown("Create a report in D:/scratch/results.")).toBe(false);
+  expect(wantsManagedMarkdown("Create a Word document.")).toBe(false);
+  expect(wantsManagedMarkdown("Do not create a report.")).toBe(false);
+  expect(wantsManagedMarkdown("Tell me what a document is.")).toBe(false);
 });
 
 describe("spoken file authorization", () => {

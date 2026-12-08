@@ -5,6 +5,7 @@ import type { Coordinator, HandoffView } from "../coordinator.ts";
 import type { DirectSendInput, DirectSendReceipt } from "../direct-send.ts";
 import { sinceFreshStart } from "../fresh-start.ts";
 import { azureLiveCallRefusal } from "../live-access.ts";
+import { saveLiveMarkdown, wantsManagedMarkdown } from "../live-artifact.ts";
 import { LiveCallController, LiveCallSignedOutError, type LiveCallDeps } from "../live-call-controller.ts";
 import { recordLiveCall, titleLiveCall } from "../live-call-record.ts";
 import { liveHistoryFrom, LiveSessionError, type LiveBot, type LiveHistoryMessage, type LiveVoiceModels } from "../live-call.ts";
@@ -15,8 +16,11 @@ import { createLiveNarrationCheckpoints } from "../live-narration-checkpoints.ts
 import { liveSessionWiring } from "../live-session-wiring.ts";
 import { liveCallSettings, liveSettingsFor, saveLiveSettings } from "../live-settings.ts";
 import { namesWorker, resolveLiveWorker } from "../live-worker-target.ts";
+import { createLiveWorkerReferences } from "../live-worker-references.ts";
+import { liveReportedResult, type LiveWorkResult } from "../live-work-result.ts";
 import { recallMessages } from "../message-db.ts";
 import { redactSecretsInText } from "../redact.ts";
+import { prerequisiteId } from "../runtime/assignment-control.ts";
 import type { RequestAuth } from "../request-auth.ts";
 import { createLiveRoutes, type LiveRouteDeps } from "../routes/live.ts";
 import type { SessionRegistry } from "../sessions.ts";
@@ -43,6 +47,17 @@ function isNativeVoiceSource(row: Message, source: Message | undefined): boolean
   return Boolean(row.role === "user" && row.callId && row.via === "call" && row.replyToId &&
     row.sendId === `voice-${row.callId}-${row.replyToId}` && source?.role === "user" &&
     source.voiceTurn?.callId === row.callId && source.sender?.id === row.sender?.id);
+}
+
+export function createLiveWorkerEffectVerifier(store: Pick<Store, "activePath">, dataDir: string) {
+  const receipts = createLiveExecutionReceipts(dataDir);
+  return (worker: Pick<HandoffView, "id" | "rootId" | "status">, root: Pick<HandoffView, "id" | "threadId" | "botId" | "voiceRequestId">): boolean => {
+    if (!root.voiceRequestId || worker.rootId !== root.id || worker.status !== "completed") return false;
+    const request = store.activePath(root.threadId).find(row => row.id === root.voiceRequestId);
+    if (!request || request.requestCancelled || !findNativeVoiceSource(store, root.threadId, request)) return false;
+    return receipts.read({ user: request.sender?.id ?? "local-owner", botId: root.botId, threadId: root.threadId, requestId: request.id })
+      .some(effect => effect.workerId === worker.id);
+  };
 }
 
 interface LiveHostDeps {
@@ -137,13 +152,27 @@ export function createLiveHost(deps: LiveHostDeps) {
   }
   const liveWiring = liveSessionWiring({ codex: () => localLiveCodex(cfg, deps.localCodex), bot: liveBotFor, history: liveHistoryFor, voiceModels: liveVoiceModelsFor, cloudHome: deps.cloudHome, othersOnLoopback: adminActivityRecording, saveAgent: (agent) => { saveConfig({ live: agent }); Object.assign(cfg, loadConfig()); }, language: appLanguage, fishAgentLanguage: () => cfg.live?.fishAgentLanguage, historyLimits: () => cfg.live });
   const liveExecution = createLiveExecutionReceipts(deps.dataDir);
-  function nativeRequestAt(capability: TurnScope): { row: Message; source: Message } | undefined {
+  const workerReferences = createLiveWorkerReferences(deps.dataDir);
+  const verifiesEffect = createLiveWorkerEffectVerifier(store, deps.dataDir);
+  function nativeRequestAt(capability: TurnScope): { row: Message; source: Message; botId: string; threadId: string; workerId?: string } | undefined {
     const { botId, threadId, generation } = capability;
+    if (!store.taskByThread(botId, threadId)) return;
     const owner = deps.directRequest(threadId);
-    if (!owner?.messageId || owner.stopped || !owner.generations.has(generation) || !store.taskByThread(botId, threadId)) return;
-    const row = store.activePath(threadId).find((line) => line.id === owner.messageId);
-    const source = findNativeVoiceSource(store, threadId, row);
-    return row && source ? { row, source } : undefined;
+    if (owner?.messageId && !owner.stopped && owner.generations.has(generation)) {
+      const row = store.activePath(threadId).find((line) => line.id === owner.messageId);
+      const source = findNativeVoiceSource(store, threadId, row);
+      if (row && source) return { row, source, botId, threadId };
+    }
+    if (deps.generation(threadId) !== generation) return;
+    const nodeId = deps.coordinationNode(generation);
+    const worker = nodeId && coordinator.node(nodeId);
+    if (!worker || worker.status !== "running" || worker.botId !== botId || worker.threadId !== threadId) return;
+    const root = coordinator.node(worker.rootId);
+    if (!root?.voiceRequestId) return;
+    const row = store.activePath(root.threadId).find((line) => line.id === root.voiceRequestId);
+    const source = findNativeVoiceSource(store, root.threadId, row);
+    return row && source ? { row, source, botId: root.botId, threadId: root.threadId,
+      ...(worker.id !== root.id ? { workerId: worker.id } : {}) } : undefined;
   }
   function voiceScheduleScope(capability: TurnScope) {
     const native = nativeRequestAt(capability);
@@ -154,24 +183,53 @@ export function createLiveHost(deps: LiveHostDeps) {
     const scheduleTerms = /\b(?:remind(?:er)?|schedule|routine|automation|monitor(?:ing)?|watch|check back|follow up|notify|ping me|let me know|tell me when|every|daily|weekly|tomorrow)\b/iu;
     const timedRequest = /^(?:every|in|at|tomorrow|when|whenever)\b.{0,100}\b(?:remind me|let me know|notify me|check back|send me|summarize|review)\b/iu;
     const cancel = /(?:^|\b(?:please|can you|could you|would you)\s+)(?:cancel|stop|remove|disable|delete|pause)\b/iu;
-    return { id: native.row.id,
+    const priorCreation = liveExecution.read({ user: native.row.sender?.id ?? "local-owner", botId: native.botId,
+      threadId: native.threadId, requestId: native.row.id }).find(effect => effect.kind === "check-back" && effect.operation === "created")?.effectId;
+    return { id: native.row.id, text, priorCreation,
       allowsCreate: !negative && (setup.test(text) && scheduleTerms.test(text) || timedRequest.test(text) || /\u092F\u093E\u0926 \u0926\u093F\u0932\u093E/iu.test(text)),
       allowsCancel: !negative && (cancel.test(text) || /\u092C\u0902\u0926 \u0915\u0930\u094B|\u0930\u0926\u094D\u0926 \u0915\u0930\u094B|\u0930\u094B\u0915\u094B/iu.test(text)),
       allowsCancelAll: /\b(?:all|every)\b|\u0938\u092D\u0940|\u0938\u093E\u0930\u0947/iu.test(text),
     };
   }
   function recordLiveEffect(capability: TurnScope, effect: LiveExecutionEffect): void {
-    const { botId, threadId } = capability;
     const native = nativeRequestAt(capability);
     if (!native) return;
-    const scope: LiveReceiptScope = { botId, threadId, user: native.row.sender?.id ?? "local-owner", requestId: native.row.id };
-    try { liveExecution.record(scope, effect); }
+    const scope: LiveReceiptScope = { botId: native.botId, threadId: native.threadId, user: native.row.sender?.id ?? "local-owner", requestId: native.row.id };
+    try { liveExecution.record(scope, { ...effect, workerId: native.workerId,
+      ...(effect.purpose ? { purpose: redactSecretsInText(effect.purpose, capability.botId).slice(0, 500) } : {}) }); }
     catch { console.warn("Could not record a verified live execution effect."); }
   }
   function ownLiveRequest(auth: RequestAuth, threadId: string, taskId: string): Message | undefined {
     const row = store.activePath(threadId).find((line) => line.id === taskId);
     const person = auth.kind === "session" ? actorKey(auth) : undefined;
     return row && row.sender?.id === person && findNativeVoiceSource(store, threadId, row) ? row : undefined;
+  }
+  const pendingDocuments = new Map<string, Promise<void>>();
+  const documentFailures = new Set<string>();
+  function ensureVoiceDocument(botId: string, threadId: string, request: Message, terminal: Message): boolean {
+    const source = findNativeVoiceSource(store, threadId, request);
+    const { id, text } = terminal;
+    if (!terminal.turnSucceeded || terminal.attachments?.length || !text?.trim() || request.requestCancelled ||
+        !source?.text || !wantsManagedMarkdown(source.text) || documentFailures.has(id)) return false;
+    if (pendingDocuments.has(id)) return true;
+    const scope: LiveReceiptScope = { botId, threadId, user: request.sender?.id ?? "local-owner", requestId: request.id };
+    const node = coordinator.inThread(threadId).findLast(row => !row.parentId && row.voiceRequestId === request.id && row.botId === botId);
+    if (node && node.status !== "completed") return false;
+    const done = saveLiveMarkdown(scope, redactSecretsInText(text, botId)).then(attachment => {
+      const path = store.activePath(threadId);
+      const currentRequest = path.find(row => row.id === request.id);
+      const answer = path.find(row => row.id === id);
+      if (!currentRequest || currentRequest.requestCancelled || !answer || answer.text !== text || answer.attachments?.length) return;
+      const committed = store.patchMessage(threadId, id, { attachments: [attachment] });
+      if (committed?.attachments?.some(row => row.path === attachment.path)) {
+        liveExecution.record(scope, { kind: "file", operation: "created", effectId: "Report.md", toolCallId: `live-markdown-${id}` });
+      }
+    }).catch(() => {
+      if (documentFailures.size >= 200) documentFailures.delete(documentFailures.values().next().value!);
+      documentFailures.add(id);
+    }).finally(() => { pendingDocuments.delete(id); liveCalls.runtimeChanged(threadId); });
+    pendingDocuments.set(id, done);
+    return true;
   }
   function liveWorkers(auth: RequestAuth, botId: string, threadId: string) {
     const visible = deps.visibleFor(auth);
@@ -186,15 +244,16 @@ export function createLiveHost(deps: LiveHostDeps) {
       const source = row && row.replyToId ? lines.get(row.replyToId) : undefined;
       if (!taskId || !row || row.sender?.id !== actor || !isNativeVoiceSource(row, source)) return [];
       const requestId = taskId;
-      return coordinator.children(root.id).flatMap(function collect(node): Array<{ node: HandoffView; taskId: string; workerId: string; name?: string; title?: string }> {
+      return coordinator.children(root.id).flatMap(function collect(node): Array<{ node: HandoffView; taskId: string; workerId: string; name?: string; title?: string; objective?: string }> {
         if (!visible.thread(node.threadId) || (node.groupId && !visible.group(node.groupId))) return [];
         const redact = (text: string | undefined) => text && redactSecretsInText(text, node.botId).slice(0, 120);
         const title = node.groupId ? store.groupTaskByThread(node.groupId, node.threadId)?.title : store.taskByThread(node.botId, node.threadId)?.title;
-        return [{ node, taskId: requestId, workerId: node.id, name: redact(store.bot(node.botId)?.name), title: redact(title) },
+        return [{ node, taskId: requestId, workerId: node.id, name: redact(store.bot(node.botId)?.name), title: redact(title), objective: redact(node.text) },
           ...coordinator.children(node.id).flatMap(collect)];
       });
     }).sort((a, b) => a.node.createdAt - b.node.createdAt || a.workerId.localeCompare(b.workerId));
-    return workers.map((worker, index) => ({ ...worker, ordinal: index + 1 }));
+    const ordinals = workerReferences({ user: actor ?? "local-owner", botId, threadId }, workers.map(({ workerId }) => workerId));
+    return workers.map((worker) => ({ ...worker, ordinal: ordinals.get(worker.workerId) }));
   }
 
   function liveWorkerSteering(node: HandoffView) {
@@ -239,12 +298,21 @@ export function createLiveHost(deps: LiveHostDeps) {
     recentVoiceHistory: liveHistoryFor,
     narrationCheckpoints: createLiveNarrationCheckpoints(deps.dataDir),
     verifiedEffects: liveExecution.read,
-    runtimeOutcome: ({ auth, botId, threadId, requestId }) => {
-      if (!liveSignedIn(auth) || !deps.visibleFor(auth).thread(threadId) || !ownLiveRequest(auth, threadId, requestId)) return;
+    runtimeResult: ({ auth, botId, threadId, requestId }): LiveWorkResult | undefined => {
+      if (!liveSignedIn(auth) || !store.taskByThread(botId, threadId) || !deps.visibleFor(auth).thread(threadId)) return;
+      const request = ownLiveRequest(auth, threadId, requestId);
+      if (!request) return;
+      if (request.requestCancelled) return { status: "cancelled" };
       const node = coordinator.inThread(threadId).findLast(row => !row.parentId && row.botId === botId && row.voiceRequestId === requestId);
-      if (!node) return;
-      if (node.status === "completed" || node.status === "failed" || node.status === "cancelled") return node.status;
-      return "running";
+      const terminal = store.activePath(threadId).findLast(row => row.requestMessageId === requestId && row.turnTerminal && !row.from && !row.automation && !row.webhookPost);
+      if (terminal && ensureVoiceDocument(botId, threadId, request, terminal)) return { status: "running" };
+      if (terminal && documentFailures.has(terminal.id)) return { status: "failed", reportedResult: "The report is in chat. The document attachment could not be verified." };
+      if (!node) return terminal?.turnSucceeded === undefined ? undefined
+        : { status: terminal.turnSucceeded ? "completed" : "failed", reportedResult: terminal.text };
+      if (node.status === "completed" || node.status === "failed" || node.status === "cancelled") {
+        return { status: node.status, reportedResult: node.result || node.outcomeDetail };
+      }
+      return { status: "running" };
     },
     scopedTasks: ({ auth, botId, threadId, taskId, workerId, workerRef }) => {
       if (!liveSignedIn(auth) || !store.taskByThread(botId, threadId) || !deps.visibleFor(auth).thread(threadId)) return;
@@ -264,7 +332,9 @@ export function createLiveHost(deps: LiveHostDeps) {
             : runtime?.status === "failed" ? "failed"
               : runtime || running ? waiting ? "waiting for a response in chat" : runtime?.status === "waiting" ? "waiting on workers" : "running"
                 : terminal ? terminal.turnSucceeded ? "agent turn completed" : "agent turn failed" : "outcome uncertain";
-        return { taskId: line.id, status, effects: taskId ? liveExecution.read({ user: actor ?? "local-owner", botId, threadId, requestId: line.id }) : undefined };
+        return { taskId: line.id, status,
+          ...(taskId ? { effects: liveExecution.read({ user: actor ?? "local-owner", botId, threadId, requestId: line.id }),
+            reportedResult: liveReportedResult(runtime?.status === "completed" || runtime?.status === "failed" ? runtime.result : terminal?.text, botId) } : {}) };
       });
       const scoped = liveWorkers(auth, botId, threadId).filter((worker) => !taskId || worker.taskId === taskId);
       const visibleWorkers = new Map(scoped.map(({ workerId, node }) => [workerId, node]));
@@ -272,14 +342,24 @@ export function createLiveHost(deps: LiveHostDeps) {
       const candidates = exact || workerRef ? scoped.filter((worker) => worker.workerId === exact) : scoped;
       const active = candidates.filter(({ node }) => !["completed", "failed", "cancelled"].includes(node.status));
       const finished = candidates.filter(({ node }) => ["completed", "failed", "cancelled"].includes(node.status));
-      const workers = (exact ? candidates : [...active.slice(0, 20), ...finished.slice(-4)]).map(({ node, taskId, workerId, name, title, ordinal }) => {
+      const workers = (exact ? candidates : [...active.slice(0, 20), ...finished.slice(-4)]).map(({ node, taskId, workerId, name, title, objective, ordinal }) => {
         const unstarted = node.status === "queued" && node.executions === 0;
         return {
-          workerId, taskId, ordinal, name, title, parentWorkerId: node.parentId === node.rootId ? undefined : node.parentId,
+          workerId, taskId, ordinal, name, title, objective, parentWorkerId: node.parentId === node.rootId ? undefined : node.parentId,
           status: node.pausedByCaller ? "paused before dispatch" : node.status,
-          ...(node.dependsOn?.length ? { prerequisites: node.dependsOn.filter(id => visibleWorkers.has(id)).map(id => ({
-            workerId: id, status: visibleWorkers.get(id)?.status,
-          })), waitingForPrerequisites: node.status === "queued" && node.dependsOn.some(id => coordinator.node(id)?.status !== "completed") } : {}),
+          ...(node.status === "cancelled" ? { termination: node.executions > 0
+            ? "Cancellation recorded. Execution termination has no adapter confirmation." : "Cancelled before first dispatch." } : {}),
+          ...(node.dependsOn?.length ? { prerequisites: node.dependsOn.flatMap(reference => {
+            const id = prerequisiteId(reference);
+            const prerequisite = visibleWorkers.get(id);
+            if (!prerequisite) return [];
+            const root = coordinator.node(prerequisite.rootId);
+            return [{ workerId: id, status: prerequisite.status,
+              ...(id !== reference ? { verifiedEffect: Boolean(root && verifiesEffect(prerequisite, root)) } : {}) }];
+          }), waitingForPrerequisites: node.status === "queued" && node.dependsOn.some(reference => {
+            const prerequisite = coordinator.node(prerequisiteId(reference));
+            return prerequisite?.status !== "completed";
+          }) } : {}),
           outcome: node.outcome,
           ...(node.runningRevision ? { lastRevision: node.runningRevision.state === "submitted" && node.status !== "running" ? "uncertain" : node.runningRevision.state } : {}),
           lastProgressAt: node.lastProgressAt, models: liveVoiceModelsFor(node.botId, node.threadId),
@@ -311,7 +391,8 @@ export function createLiveHost(deps: LiveHostDeps) {
       if (["completed", "failed", "cancelled"].includes(node.status)) return "That worker has already ended. Check its recorded outcome.";
       if (action === "cancel") {
         return coordinator.stopHandoff(node.id) === "stopped"
-          ? "Cancellation was recorded for the selected worker and its dependents."
+          ? `Cancellation was recorded for the selected worker and its dependents. ${node.executions > 0
+            ? "The runtime requested a stop. Underlying execution termination is unconfirmed." : "This worker had not started execution."}`
           : "No worker was stopped. Check its latest status.";
       }
       if (action === "pause" || action === "resume") {
@@ -362,24 +443,28 @@ export function createLiveHost(deps: LiveHostDeps) {
       if (deps.directRequest(threadId) !== owner || result === "indeterminate") return "Revision outcome is uncertain. Check the chat before retrying.";
       return result === "steered" ? "The revised instructions were delivered to that running turn. Its permissions are unchanged." : "The running turn did not accept the revision.";
     },
-    recallVoice: ({ auth, botId, threadId, terms }) => {
+    recallVoice: ({ auth, botId, threadId, terms, includeHistory }) => {
       const visible = deps.visibleFor(auth);
       const bot = store.bot(botId);
       if (!bot || bot.memoryEnabled === false || !liveSignedIn(auth) || !visible.thread(threadId) || !store.taskByThread(botId, threadId)) return [];
       const readable = threadReadableFrom(threadId);
-      const threads = store.tasks(botId).filter((task) => task.threadId !== threadId && visible.thread(task.threadId) &&
+      const threads = includeHistory ? store.tasks(botId).filter((task) => task.threadId !== threadId && visible.thread(task.threadId) &&
         readable(task.threadId) && deps.mayReach(task.threadId, threadId) && !deps.confined(task.threadId) && !botApiThread(task.threadId))
-        .sort((a, b) => (b.updatedAt ?? b.createdAt) - (a.updatedAt ?? a.createdAt)).slice(0, 100).map((task) => task.threadId);
+        .sort((a, b) => (b.updatedAt ?? b.createdAt) - (a.updatedAt ?? a.createdAt)).slice(0, 100).map((task) => task.threadId) : [];
       const excerpt = (text: string) => redactSecretsInText(text, botId).slice(0, 350);
-      const notes = deps.memoryIds(botId, threadId).slice(0, 4).flatMap((id) => searchMemoryFiles(id, terms, 4)).slice(0, 4)
-        .map((entry) => ({ ...entry, snippet: excerpt(entry.snippet) }));
+      const current = (file: string) => file !== "memory/archive.md" && !file.startsWith("memory/log/");
+      const notes = deps.memoryIds(botId, threadId).slice(0, 4).flatMap((id) => {
+        const matches = searchMemoryFiles(id, terms, 8).filter(entry => current(entry.file));
+        return matches.map((entry) => ({ ...entry, scope: id, snippet: excerpt(entry.snippet) }));
+      }).slice(0, 4);
       const conversations = recallMessages(terms, threads, 4).map((hit) => ({
         threadId: hit.threadId, messageId: hit.messageId, at: hit.at, role: hit.role, excerpt: excerpt(hit.snippet),
       }));
-      return { notes, conversations };
+      return { currentNotes: notes, historicalExcerpts: conversations };
     },
     voiceScopeRefusal: async ({ auth, botId, threadId, text }) => {
       const task = store.taskByThread(botId, threadId);
+      if (task && liveSignedIn(auth) && deps.visibleFor(auth).thread(threadId) && wantsManagedMarkdown(text)) return null;
       const workspace = task?.cwd ?? store.bot(botId)?.cwd ?? workspaceDir(botId);
       const allowed = Boolean(task && liveSignedIn(auth) && deps.visibleFor(auth).thread(threadId) &&
         (auth.kind === "loopback" ? auth.trust !== "service" : auth.scopes.includes("admin")));
@@ -422,6 +507,20 @@ export function createLiveHost(deps: LiveHostDeps) {
       }
     },
     log: (line) => console.log(line),
+  });
+
+  store.onChange(change => {
+    if ((change.type !== "message" && change.type !== "message.patch") || !change.message.turnTerminal ||
+        !change.message.turnSucceeded || change.message.attachments?.length || change.message.from ||
+        change.message.automation || change.message.webhookPost || !change.message.requestMessageId) return;
+    queueMicrotask(() => {
+      const { threadId, message } = change;
+      const bot = store.botByThread(threadId);
+      const path = store.activePath(threadId);
+      const request = path.find(row => row.id === message.requestMessageId);
+      const current = path.find(row => row.id === message.id);
+      if (bot && request && current) ensureVoiceDocument(bot.id, threadId, request, current);
+    });
   });
 
   function reportLiveWorker(node: HandoffView): void {
