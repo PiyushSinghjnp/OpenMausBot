@@ -1,5 +1,5 @@
 // GitHub Actions' expression language, the part ci.yml uses: literals, property paths, ! == != && || and
-// parentheses, contains(), fromJSON() and format(). As GitHub evaluates them: && and || return an operand, string
+// parentheses, contains(), startsWith(), fromJSON() and format(). As GitHub evaluates them: && and || return an operand, string
 // comparison ignores case, and a missing property is null.
 type Value = string | number | boolean | null | Value[] | { [key: string]: Value };
 
@@ -24,6 +24,7 @@ const text = (value: Value): string => (value === null ? "" : typeof value === "
 const FUNCTIONS: Record<string, (...args: Value[]) => Value> = {
   contains: (search, item) => Array.isArray(search) ? search.some((entry) => equal(entry, item))
     : text(search).toLowerCase().includes(text(item).toLowerCase()),
+  startsWith: (search, prefix) => text(search).toLowerCase().startsWith(text(prefix).toLowerCase()),
   fromJSON: (json) => JSON.parse(text(json)) as Value,
   format: (template, ...args) => text(template).replace(/\{(\d+)\}/g, (_, index: string) => text(args[Number(index)] ?? null)),
 };

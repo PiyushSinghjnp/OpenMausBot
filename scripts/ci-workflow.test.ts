@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import { EVALS_LANE, PACKAGED_SERVER_LANE, vitestLane } from "./ci-linux-lanes.mjs";
 import { SELECTABLE_JOBS, vitestMatrix } from "./ci-scope.mjs";
-import { interpolate } from "./testing/github-expression.ts";
+import { evaluate, interpolate } from "./testing/github-expression.ts";
 
 const workflow = parse(readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8"));
 const requiredRuntimeJobs = ["build", "vitest", "behavior-evals", "packaged-server", "windows-cua", "electron-smokes"];
@@ -140,6 +140,29 @@ describe("CI concurrency", () => {
     expect(delegated).toContain("/api/threads/${customThreadId}/respond");
     expect(delegated).not.toContain("pendingCard((await api(\"/api/bots\"))");
     expect(delegated).not.toContain("/tasks/${peerThread.threadId}`");
+  });
+
+  it("runs workflows that publish to the legacy updater only in the canonical repository", () => {
+    const release = parse(readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8"));
+    const sync = parse(readFileSync(new URL("../.github/workflows/sync-published-release.yml", import.meta.url), "utf8"));
+    for (const repository of ["milind-soni/OpenMausBot", "fork-owner/OpenMausBot"]) {
+      const canonical = repository === "milind-soni/OpenMausBot";
+      for (const event_name of ["push", "workflow_dispatch"]) {
+        expect(evaluate(release.jobs.prepare.if, { github: { repository, event_name } })).toBe(canonical);
+      }
+      expect(evaluate(sync.jobs.mirror.if, { github: { repository, event_name: "workflow_dispatch" } })).toBe(canonical);
+      for (const { tag_name, prerelease, eligible } of [
+        { tag_name: "v0.1.199", prerelease: false, eligible: true },
+        { tag_name: "v0.1.199-rc.1", prerelease: true, eligible: false },
+        { tag_name: "connector-v1.0.0", prerelease: false, eligible: false },
+      ]) {
+        const github = { repository, event_name: "release", event: { release: { tag_name, prerelease } } };
+        expect(evaluate(sync.jobs.mirror.if, { github })).toBe(canonical && eligible);
+      }
+    }
+    for (const [name, job] of Object.entries(release.jobs) as [string, { needs?: string | string[] }][]) {
+      if (name !== "prepare") expect(Array.isArray(job.needs) ? job.needs : [job.needs], name).toContain("prepare");
+    }
   });
 
   it("makes a release wait for its commit's CI gate before any draft", () => {
