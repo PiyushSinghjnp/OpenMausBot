@@ -22,9 +22,36 @@ export interface GeminiAudio {
   close(): void;
 }
 
-// Posts the input as it comes; the page resamples, so the worklet does not depend on the device's rate.
+// Batch native worklet messages across the device's render quanta.
 const WORKLET = `registerProcessor("omb-mic", class extends AudioWorkletProcessor {
-  process(inputs) { const c = inputs[0] && inputs[0][0]; if (c) this.port.postMessage(c.slice(0)); return true; }
+  constructor(options) {
+    super();
+    const size = options.processorOptions?.frameSamples;
+    this.frame = size ? new Float32Array(size) : null;
+    this.pending = 0;
+    this.epoch = 0;
+    this.port.onmessage = ({ data }) => { this.pending = 0; this.epoch = data; };
+  }
+  process(inputs) {
+    const channel = inputs[0]?.[0];
+    if (!channel) return true;
+    if (!this.frame) {
+      this.port.postMessage(channel.slice());
+      return true;
+    }
+    for (let offset = 0; offset < channel.length;) {
+      const count = Math.min(this.frame.length - this.pending, channel.length - offset);
+      this.frame.set(channel.subarray(offset, offset + count), this.pending);
+      this.pending += count;
+      offset += count;
+      if (this.pending === this.frame.length) {
+        this.port.postMessage({ samples: this.frame, epoch: this.epoch, endFrame: currentFrame + offset }, [this.frame.buffer]);
+        this.frame = new Float32Array(this.pending);
+        this.pending = 0;
+      }
+    }
+    return true;
+  }
 });`;
 
 /** Linear resampling to 16 kHz 16-bit PCM; keeps the fractional position between calls. */
@@ -65,6 +92,8 @@ export class MicResampler {
   /** Forgets the samples not yet sent as a chunk. */
   drop(): void {
     this.pending = [];
+    this.position = 0;
+    this.last = 0;
   }
 }
 
@@ -96,6 +125,7 @@ export function browserGeminiAudio(speakerRate = SPEAKER_RATE, maxBufferedSecond
   let source: MediaStreamAudioSourceNode | null = null;
   let node: AudioWorkletNode | null = null;
   let resampler: MicResampler | null = null;
+  let captureEpoch = 0;
   const playing = new Map<AudioBufferSourceNode, ScheduledAudio>();
   let played = 0;
   let speech = 0;
@@ -153,10 +183,14 @@ export function browserGeminiAudio(speakerRate = SPEAKER_RATE, maxBufferedSecond
       if (!context) return;
       const mic = new MicResampler(context.sampleRate, playbackBlocked ? NATIVE_MIC_CHUNK : MIC_CHUNK);
       resampler = mic;
-      node = new AudioWorkletNode(context, "omb-mic");
-      node.port.onmessage = (event: MessageEvent<Float32Array>) => {
-        if (micEnabled) mic.push(event.data).forEach(onChunk);
+      node = new AudioWorkletNode(context, "omb-mic", playbackBlocked
+        ? { processorOptions: { frameSamples: Math.floor(context.sampleRate / 50) } } : undefined);
+      node.port.onmessage = (event: MessageEvent<Float32Array | { samples: Float32Array; epoch: number }>) => {
+        if (!micEnabled) return;
+        if (event.data instanceof Float32Array) mic.push(event.data).forEach(onChunk);
+        else if (event.data.epoch === captureEpoch) mic.push(event.data.samples).forEach(onChunk);
       };
+      if (captureEpoch) node.port.postMessage(captureEpoch);
       source = context.createMediaStreamSource(stream);
       source.connect(node);
       // Pull the capture worklet on WebKit. Its output buffers stay silent.
@@ -164,10 +198,12 @@ export function browserGeminiAudio(speakerRate = SPEAKER_RATE, maxBufferedSecond
     },
     dropMic() {
       resampler?.drop();
+      if (playbackBlocked) node?.port.postMessage(++captureEpoch);
     },
     setMicEnabled(on) {
+      if (micEnabled === on) return;
       micEnabled = on;
-      resampler?.drop();
+      audio.dropMic();
       for (const track of stream?.getAudioTracks() ?? []) track.enabled = on;
     },
     play(pcm) {

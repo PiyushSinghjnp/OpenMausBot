@@ -14,6 +14,10 @@ import { PlaybackTranscript, isListeningAcknowledgment, splitPlayedTranscript } 
 import { FISH_UPDATE_PREFIX, type FishAgentSession, type FishSessionOptions, type FishSessionStarter } from "./live-call-fish";
 
 const INCOMPLETE_SPEECH = /(?:[,\-–—…]|\b(?:and|or|because|if|but|um+|uh+|matlab|lekin|aur)|(?:और|लेकिन|क्योंकि|मतलब))\s*$/iu;
+const WORK_MIC_QUIET_MS = 300;
+const WORK_PLAYBACK_QUIET_MS = 450;
+const MAX_MIC_RECOVERY_BYTES = 16_000 * 2 * 8;
+const MIC_DRAIN_POLL_MS = 40;
 type SpokenResponse = { segmentId: string; text: string };
 const playback = (audio: GeminiAudio | null) => audio?.playbackPosition?.() ?? { played: 0, speech: 0, queued: 0 };
 export function geminiSessionStarter(deps: GeminiSessionDeps = browserDeps): FishSessionStarter<LiveGeminiSession> {
@@ -67,6 +71,11 @@ class GeminiLiveSession implements FishAgentSession {
   private nativeReconnect: ReturnType<typeof setTimeout> | null = null;
   private nativeSetup: ReturnType<typeof setTimeout> | null = null;
   private nativeCongestionAt: number | null = null;
+  private micDrainTimer: ReturnType<typeof setTimeout> | null = null;
+  private micRecovery: Array<{ pcm: ArrayBuffer; hasSignal: boolean }> = [];
+  private micRecoveryBytes = 0;
+  private micRecoveryOverflow = false;
+  private micEndPending = false;
   private nativeRenewals = 0;
   private nativeConnectedAt: number | null = null;
   private sessionToken: LiveGeminiSession;
@@ -77,6 +86,17 @@ class GeminiLiveSession implements FishAgentSession {
   private nativeTurnPlayedAudio = false;
   private nativeProviderBusy = false;
   private nativeUpdateTurn: ReturnType<typeof setTimeout> | null = null;
+  private workSpeech: Extract<Outgoing, { workSpeech: string }> | null = null;
+  private workPlaybackStart = 0;
+  private workQueuedAudio = false;
+  private readonly workTranscript = new PlaybackTranscript();
+  private workBoundary: ReturnType<typeof setTimeout> | null = null;
+  private micQuietUntil = 0;
+  private micBurstAt = 0;
+  private lastMicSignal = 0;
+  private workQuietUntil = 0;
+  private callerReplyUntil = 0;
+  private readonly pendingNativeTools = new Set<string>();
   private readonly nativeToolIds = new Set<string>();
   private readonly narration = new LiveNarration();
   private readonly narrationToolIds = new Set<string>();
@@ -91,6 +111,8 @@ class GeminiLiveSession implements FishAgentSession {
   private nativeTurnOpen = false;
   private nativeRepeated = false;
   private nativeCallerActive = false;
+  private nativeCallerEnded = false;
+  private nativeCallerSequence = 0;
   private nativeBackchannelCandidate = false;
   private nativeRestoringNarration = false;
   private narrationWatchPosition = 0;
@@ -142,6 +164,7 @@ class GeminiLiveSession implements FishAgentSession {
     if (this.options.native && options?.audio !== false) {
       this.beginNativeCaller();
       this.nativeCallerActive = false;
+      this.callerReplyUntil = 0;
       this.narrationRequest = { text, at: Date.now() };
     }
     this.post({ clientContent: { turns: [{ role: "user", parts: [{ text }] }], turnComplete: options?.audio !== false } });
@@ -153,15 +176,22 @@ class GeminiLiveSession implements FishAgentSession {
     const typedPrefix = `${workPrefix}${LIVE_TYPED_CONTEXT} `;
     const typedRequest = !speak && this.narration.acceptsTypedRevisions && text.startsWith(typedPrefix) ? text.slice(typedPrefix.length) : undefined;
     const workRecord = text.startsWith(workPrefix) ? text.slice(workPrefix.length) : text;
-    const audibleUpdate = this.options.native && speak ? `${workPrefix}Give the caller a spoken update from this work record: ${JSON.stringify(workRecord)}` : undefined;
+    if (this.options.native && speak) {
+      return this.post({ workSpeech: `${workPrefix}Give the caller a spoken update from this work record: ${JSON.stringify(workRecord)}`, attempt: 0 });
+    }
     this.post({
-      clientContent: { turns: [{ role: audibleUpdate ? "user" : "model", parts: [{ text: audibleUpdate ?? (typedRequest ? `${LIVE_TYPED_CONTEXT} ${JSON.stringify(typedRequest)}` : text) }] }], turnComplete: speak || Boolean(typedRequest) },
+      clientContent: { turns: [{ role: "model", parts: [{ text: typedRequest ? `${LIVE_TYPED_CONTEXT} ${JSON.stringify(typedRequest)}` : text }] }], turnComplete: speak || Boolean(typedRequest) },
       ...(typedRequest ? { typedRequest } : {}),
+      ...(this.options.native && !speak && !text.startsWith(typedPrefix) ? { quietWork: true as const } : {}),
     });
   }
 
   async setMicMuted(muted: boolean): Promise<void> {
     if (muted && !this.muted) {
+      this.muted = true;
+      this.clearMicRecovery();
+      this.micQuietUntil = 0;
+      this.lastMicSignal = 0;
       this.clearActivityNotice();
       if (this.options.native) {
         const held = this.heldCalls.splice(0);
@@ -172,12 +202,13 @@ class GeminiLiveSession implements FishAgentSession {
       this.finishNativeCallerSpeech();
       this.narrationRequest = null;
       if (this.options.native) this.heardThisTurn = false;
-      this.send({ realtimeInput: { audioStreamEnd: true } });
+      if (this.options.native && !this.linked) this.micEndPending = true;
+      else this.send({ realtimeInput: { audioStreamEnd: true } });
     }
     // Audio captured while muted that has not made a whole chunk yet is never sent.
     if (!muted && this.muted) this.audio?.dropMic();
     this.muted = muted;
-    if (this.options.native) this.audio?.setMicEnabled?.(!muted && this.linked);
+    if (this.options.native) this.audio?.setMicEnabled?.(!muted);
   }
 
   async end(): Promise<void> {
@@ -211,6 +242,7 @@ class GeminiLiveSession implements FishAgentSession {
     this.narrationTranscript.clear();
     this.heard = this.said = "";
     this.outbox = [];
+    this.clearMicRecovery();
   }
 
   private connect(onSetup: () => void, onEarlyClose: (code: number) => void): void {
@@ -253,6 +285,11 @@ class GeminiLiveSession implements FishAgentSession {
         if (this.options.native) this.audio?.setMicEnabled?.(!this.muted);
         if (this.ready) this.options.callbacks.onNotice?.(null);
         onSetup();
+        if (this.micEndPending) {
+          this.micEndPending = false;
+          this.send({ realtimeInput: { audioStreamEnd: true } });
+        }
+        this.drainMicRecovery();
         this.flush();
         this.scheduleNarration();
       }
@@ -283,11 +320,18 @@ class GeminiLiveSession implements FishAgentSession {
     this.clearActivityTimer();
     if (this.options.native) {
       const midNarration = this.narration.generating && !this.narrationDone;
+      if (this.nativeCallerActive && !this.nativeCallerEnded && this.heard) {
+        this.heard = "";
+        this.options.callbacks.onUserTranscript({ segmentId: `s${this.segment++}`, text: "", final: true });
+      }
       this.nativeRestoringNarration = this.narration.hasNarration;
       this.clearNativeGoAway();
       this.clearNarrationTimers();
+      this.finishWorkSpeech("interrupted");
       this.clearNativeUpdateTurn();
       this.nativeProviderBusy = false;
+      this.callerReplyUntil = this.micQuietUntil = 0;
+      this.pendingNativeTools.clear();
       if (this.nativeConnectedAt !== null && Date.now() - this.nativeConnectedAt >= STABLE_NATIVE_CONNECTION_MS) this.resetNativeRecovery();
       this.nativeConnectedAt = null;
       this.clearNarrationIntentTimer();
@@ -306,12 +350,11 @@ class GeminiLiveSession implements FishAgentSession {
       this.heldCalls = [];
       this.finishNativeCallerSpeech();
       this.narrationRequest = null;
-      this.audio?.dropMic();
-      this.audio?.setMicEnabled?.(false);
       this.heardThisTurn = false;
       this.nativeInterrupted = false;
       this.nativeRepeated = false;
       this.nativeCongestionAt = null;
+      this.clearMicDrain();
     }
     const tokenUsable = !this.sessionToken.resume_expires_at || Date.parse(this.sessionToken.resume_expires_at) > Date.now() + 5_000;
     if (resumable && tokenUsable && this.handle && this.reconnects < (this.options.native ? NATIVE_RECONNECTS : MAX_RECONNECTS)) {
@@ -401,13 +444,14 @@ class GeminiLiveSession implements FishAgentSession {
       }
     } else if (activity === "ACTIVITY_END") {
       this.clearActivityNotice();
-      if (this.options.native) this.holdNativeCallerSpeech(INCOMPLETE_SPEECH.test(this.heard + (content?.inputTranscription?.text ?? content?.interimInputTranscription?.text ?? "")) ? 850 : HEARD_QUIET_MS);
-    } else if (this.options.native && (content?.interrupted || content?.interimInputTranscription?.text || content?.inputTranscription?.text)) {
+      if (this.options.native) this.nativeCallerEnded = true;
+    } else if (this.options.native && (content?.interimInputTranscription?.text || content?.inputTranscription?.text)) {
       if (!this.nativeCallerActive && !this.muted) this.beginNativeCaller(false);
-      this.holdNativeCallerSpeech(HEARD_WAIT_MS);
+      if (!this.nativeCallerEnded) this.holdNativeCallerSpeech(HEARD_WAIT_MS);
     }
     if (content) {
       if (this.options.native && content.interactionStatus) this.nativeProviderBusy = content.interactionStatus === "IN_PROGRESS";
+      if (this.options.native && content.waitingForInput) this.callerReplyUntil = Date.now() + GEMINI_ACTIVITY_STUCK_MS;
       const heard = content.inputTranscription?.text;
       if (heard) {
         this.clearActivityNotice();
@@ -417,6 +461,11 @@ class GeminiLiveSession implements FishAgentSession {
       } else if (this.options.native && content.interimInputTranscription?.text) {
         this.options.callbacks.onUserTranscript({ segmentId: `s${this.segment}`, text: (this.heard + content.interimInputTranscription.text).slice(0, MAX_NATIVE_TRANSCRIPT), final: false });
       }
+    }
+    if (this.options.native && this.nativeCallerEnded && (activity === "ACTIVITY_END" || content?.inputTranscription?.text || content?.interimInputTranscription?.text)) {
+      const tail = this.heard + (content?.interimInputTranscription?.text ?? "");
+      const delay = this.nativeCallerActive && !this.heard ? HEARD_WAIT_MS : INCOMPLETE_SPEECH.test(tail) ? 850 : HEARD_QUIET_MS;
+      this.holdNativeCallerSpeech(delay);
     }
     const cancelled = message.toolCallCancellation?.ids ?? [];
     if (cancelled.length) this.cancelCalls(cancelled);
@@ -449,7 +498,10 @@ class GeminiLiveSession implements FishAgentSession {
           this.watchNarration();
         }
         if (this.audio?.play(pcm) === false && this.options.native) return this.failNativeAudio();
-        if (this.audio) this.nativeTurnPlayedAudio = true;
+        if (this.audio) {
+          this.nativeTurnPlayedAudio = true;
+          if (this.workSpeech) this.workQueuedAudio = true;
+        }
         if (!this.speaking) {
           this.speaking = true;
           this.options.callbacks.onModeChange("speaking");
@@ -462,6 +514,7 @@ class GeminiLiveSession implements FishAgentSession {
         this.finishHeardUnlessHeld();
         this.said = this.options.native ? (this.said + said).slice(-MAX_NATIVE_OUTPUT_TRANSCRIPT) : this.said + said;
         if (this.narration.generating) this.markNarrationTranscript();
+        if (this.workSpeech) this.workTranscript.observe(playback(this.audio), this.said);
         this.options.callbacks.onAgentResponseDelta({ segmentId: this.options.native ? `a${this.nativeOutput}` : `a${this.segment}`, text: this.said });
       }
       if (this.options.native && content.turnComplete && !content.interrupted && !this.nativeInterrupted) {
@@ -473,6 +526,7 @@ class GeminiLiveSession implements FishAgentSession {
       if (content.interrupted) {
         this.heardThisTurn = false;
         if (this.options.native) {
+          this.finishWorkSpeech("interrupted");
           this.interruptNarration(true);
           if (!this.nativeInterrupted || this.speaking) this.dropNativeOutput();
           this.nativeInterrupted = true;
@@ -483,7 +537,12 @@ class GeminiLiveSession implements FishAgentSession {
         }
       }
       if (content.turnComplete) {
-        if (!this.nativeProviderBusy) this.clearNativeUpdateTurn();
+        if (!this.nativeProviderBusy) {
+          this.clearNativeUpdateTurn();
+          if (!this.nativeInterrupted && !content.waitingForInput) this.callerReplyUntil = 0;
+          if (!this.workQueuedAudio) this.finishWorkSpeech("silent");
+          else if (this.audio?.idle() !== false) this.finishWorkSpeech("played");
+        }
         if (!this.nativeInterrupted) this.finishHeardUnlessHeld();
         if (!this.options.native) this.heardThisTurn = false;
         else {
@@ -546,6 +605,7 @@ class GeminiLiveSession implements FishAgentSession {
 
   private playbackIdle(): void {
     if (!this.turnDone) return;
+    if (!this.nativeProviderBusy && !this.nativeTurnOpen) this.finishWorkSpeech("played");
     if (this.nativeCompletedSpeech.length) {
       if (this.nativePlayedSpeech.length + this.nativeCompletedSpeech.length > MAX_NATIVE_OUTBOX) return this.failNativeAudio();
       this.nativePlayedSpeech.push(...this.nativeCompletedSpeech.splice(0));
@@ -562,6 +622,7 @@ class GeminiLiveSession implements FishAgentSession {
     }
     if (this.speaking) {
       this.speaking = false;
+      if (this.options.native && !this.nativeCallerActive) this.workQuietUntil = Date.now() + WORK_PLAYBACK_QUIET_MS;
       this.options.callbacks.onModeChange("listening");
     }
     this.flush();
@@ -678,13 +739,22 @@ class GeminiLiveSession implements FishAgentSession {
     const id = call.id ?? "";
     const name = call.name ?? "";
     const tool = this.options.clientTools[name];
+    const caller = this.nativeCallerSequence;
+    const micBurst = this.micBurstAt;
+    if (this.options.native) this.pendingNativeTools.add(id);
     const answer = tool ? tool(call.args ?? {}, { callId: id }) : Promise.resolve(`There is no tool named ${name}.`);
     void answer.then((result) => {
       if (this.cancelledCalls.has(id)) return;
       const text = String(result);
-      if (this.options.native) return this.nativeToolResponse(call, text);
+      if (this.options.native) {
+        const callerMovedOn = caller !== this.nativeCallerSequence || this.micBurstAt > micBurst;
+        const previousAcceptance = name === "delegate" && callerMovedOn && /^Task [\w.-]+ was accepted\b/u.test(text);
+        return this.nativeToolResponse(call, text, previousAcceptance);
+      }
       this.post({ toolResponse: { functionResponses: [{ id, name, response: { result: text, scheduling: "WHEN_IDLE" } }] }, callId: id, text });
-    }, () => undefined);
+    }, () => undefined).finally(() => {
+      if (this.pendingNativeTools.delete(id)) this.flush();
+    });
   }
 
   /** On resuming with a handle older than some tool calls, their answers reach Gemini as the bot's words instead. */
@@ -696,20 +766,92 @@ class GeminiLiveSession implements FishAgentSession {
 
   private forKnownCall(message: Outgoing): Outgoing {
     if (!("toolResponse" in message) || !this.unknownCalls.has(message.callId)) return message;
-    if (this.options.native) return { clientContent: { turns: [{ role: "model", parts: [{ text: `${LIVE_VOICE_CONTEXT_PREFIX} ${message.text}` }] }], turnComplete: false } };
+    if (this.options.native) return { clientContent: { turns: [{ role: "model", parts: [{ text: `${LIVE_VOICE_CONTEXT_PREFIX} ${message.text}` }] }], turnComplete: false }, quietWork: true };
     return { clientContent: { turns: [{ role: "user", parts: [{ text: `${FISH_UPDATE_PREFIX} ${message.text}` }] }], turnComplete: true } };
   }
 
   private sendAudio(pcm: ArrayBuffer): void {
-    if (!this.ready || this.muted) return;
-    if (this.options.native && (this.socket?.bufferedAmount ?? 0) > MAX_NATIVE_SOCKET_QUEUE) {
-      const now = Date.now();
-      this.nativeCongestionAt ??= now;
-      if (now - this.nativeCongestionAt > 2_000) this.socket?.close(4000);
+    if (!this.ready || this.muted || this.ended) return;
+    let hasSignal = false;
+    if (this.options.native && pcm.byteLength >= 640) {
+      const samples = new Int16Array(pcm);
+      let squareSum = 0;
+      for (let i = 0; i < samples.length; i += 4) squareSum += samples[i] * samples[i];
+      if (squareSum / Math.ceil(samples.length / 4) > 150 ** 2) {
+        hasSignal = true;
+        const now = Date.now();
+        if (now - this.lastMicSignal > WORK_MIC_QUIET_MS) this.micBurstAt = now;
+        this.lastMicSignal = now;
+        this.micQuietUntil = Math.min(now + WORK_MIC_QUIET_MS, this.micBurstAt + HEARD_WAIT_MS);
+      }
+    }
+    if (!this.options.native) {
+      this.send(microphoneInput(pcm));
       return;
     }
+    if (!this.micRecovery.length && !this.micRecoveryOverflow && this.linked &&
+        !this.nativeSocketCongested() && this.send(microphoneInput(pcm))) return;
+    if (this.micRecoveryBytes + pcm.byteLength > MAX_MIC_RECOVERY_BYTES) {
+      this.clearMicRecovery();
+      this.micRecoveryOverflow = true;
+    }
+    if (!this.micRecoveryOverflow) {
+      this.micRecovery.push({ pcm, hasSignal });
+      this.micRecoveryBytes += pcm.byteLength;
+    }
+    this.drainMicRecovery();
+  }
+
+  private nativeSocketCongested(): boolean {
+    if ((this.socket?.bufferedAmount ?? 0) > MAX_NATIVE_SOCKET_QUEUE) {
+      this.nativeCongestionAt ??= Date.now();
+      if (Date.now() - this.nativeCongestionAt > 2_000) this.socket?.close(4000);
+      return true;
+    }
     this.nativeCongestionAt = null;
-    this.send(microphoneInput(pcm));
+    return false;
+  }
+
+  private drainMicRecovery(): void {
+    if (!this.options.native || !this.linked || this.muted || this.socket?.readyState !== 1) return;
+    if (this.micRecoveryOverflow) {
+      if (Date.now() - this.lastMicSignal < HEARD_QUIET_MS) {
+        this.scheduleMicDrain();
+        return;
+      }
+      this.clearMicRecovery();
+      return;
+    }
+    while (this.micRecovery.length && this.linked && !this.nativeSocketCongested()) {
+      const { pcm, hasSignal } = this.micRecovery[0]!;
+      if (!this.send(microphoneInput(pcm))) break;
+      this.micRecovery.shift();
+      this.micRecoveryBytes -= pcm.byteLength;
+      if (hasSignal) this.callerReplyUntil = Math.max(this.callerReplyUntil, Date.now() + HEARD_WAIT_MS);
+    }
+    if (this.micRecovery.length && this.socket?.readyState === 1) this.scheduleMicDrain();
+    else this.clearMicDrain();
+  }
+
+  private scheduleMicDrain(): void {
+    this.micDrainTimer ??= setTimeout(() => {
+      this.micDrainTimer = null;
+      this.drainMicRecovery();
+      this.flush();
+      this.scheduleNarration();
+    }, MIC_DRAIN_POLL_MS);
+  }
+
+  private clearMicDrain(): void {
+    if (this.micDrainTimer) clearTimeout(this.micDrainTimer);
+    this.micDrainTimer = null;
+  }
+
+  private clearMicRecovery(): void {
+    this.clearMicDrain();
+    this.micRecovery = [];
+    this.micRecoveryBytes = 0;
+    this.micRecoveryOverflow = false;
   }
 
   /** Sent now, or kept for the next connection and, for the bot's words, for when the agent stops speaking. */
@@ -722,12 +864,34 @@ class GeminiLiveSession implements FishAgentSession {
 
   private flush(): void {
     while (this.linked && this.socket?.readyState === 1 && this.outbox.length) {
-      const held = "clientContent" in this.outbox[0] &&
-        (this.speaking || this.nativeCallerQuiet || this.nativeProviderBusy || this.nativeUpdateTurn || this.narration.generating || this.wentAway && this.options.native);
+      const first = this.outbox[0];
+      const background = "workSpeech" in first || ("clientContent" in first && first.quietWork);
+      const held = !("toolResponse" in first) &&
+        (this.speaking || this.nativeCallerActive || this.nativeCallerQuiet || this.nativeProviderBusy || this.nativeUpdateTurn || this.nativeTurnOpen || this.narration.generating || this.wentAway && this.options.native ||
+          background && (this.workSpeech || this.heldCalls.length || this.pendingNativeTools.size || this.micRecovery.length || this.waitForWorkBoundary()));
       const index = held ? (this.options.native ? this.outbox.findIndex((message) => "toolResponse" in message) : -1) : 0;
       if (index < 0) return;
       const message = this.outbox.splice(index, 1)[0]!;
       if ("toolResponse" in message) this.send({ toolResponse: message.toolResponse });
+      else if ("workSpeech" in message) {
+        this.workSpeech = message;
+        this.workPlaybackStart = playback(this.audio).speech;
+        this.workQueuedAudio = false;
+        this.heardThisTurn = false;
+        this.narrationRequest = null;
+        this.nativeRestoringNarration = false;
+        this.nativeTurnOpen = true;
+        this.nativeUpdateTurn = setTimeout(() => {
+          this.clearNativeUpdateTurn();
+          if (!this.linked || this.nativeProviderBusy || this.speaking) return;
+          this.nativeTurnOpen = false;
+          this.finishWorkSpeech("silent");
+          this.flush();
+          this.scheduleNarration();
+        }, GEMINI_ACTIVITY_STUCK_MS);
+        const remaining = message.heard ? ` The caller interrupted after hearing: ${JSON.stringify(message.heard)}. Give only useful remaining information and do not repeat what was heard.` : "";
+        this.send({ realtimeInput: { text: message.workSpeech + remaining } });
+      }
       else {
         if (this.options.native && message.clientContent.turnComplete) {
           this.heardThisTurn = false;
@@ -758,6 +922,7 @@ class GeminiLiveSession implements FishAgentSession {
     if (this.nativeCallerQuiet) clearTimeout(this.nativeCallerQuiet);
     this.nativeCallerQuiet = null;
     this.nativeCallerActive = false;
+    this.nativeCallerEnded = false;
     const backchannel = this.nativeBackchannelCandidate && isListeningAcknowledgment(this.heard);
     this.nativeBackchannelCandidate = false;
     if (backchannel) {
@@ -788,8 +953,10 @@ class GeminiLiveSession implements FishAgentSession {
     this.playbackIdle();
   }
 
-  private nativeToolResponse(call: ToolCall, text: string): void {
-    const response = nativeToolResponse(call, text);
+  private nativeToolResponse(call: ToolCall, text: string, previousAcceptance = false): void {
+    const response = previousAcceptance
+      ? nativeToolResponse(call, `Receipt for a previous utterance. Keep it as context for that request and answer the caller's current speech independently. ${text.split(". ", 1)[0]}.`, "SILENT")
+      : nativeToolResponse(call, text);
     if (response) this.post(response);
   }
 
@@ -801,6 +968,10 @@ class GeminiLiveSession implements FishAgentSession {
   private clearNativeTimers(): void {
     this.clearNativeSetup();
     this.clearNativeUpdateTurn();
+    this.workSpeech = null;
+    this.workTranscript.clear();
+    if (this.workBoundary) clearTimeout(this.workBoundary);
+    this.workBoundary = null;
     this.clearNativeGoAway();
     this.clearNarrationTimers();
     if (this.nativeReconnect) clearTimeout(this.nativeReconnect);
@@ -814,6 +985,33 @@ class GeminiLiveSession implements FishAgentSession {
     this.nativeUpdateTurn = null;
   }
 
+  private waitForWorkBoundary(): boolean {
+    const wait = Math.max(this.micQuietUntil, this.workQuietUntil, this.callerReplyUntil) - Date.now();
+    if (this.workBoundary) clearTimeout(this.workBoundary);
+    this.workBoundary = null;
+    if (wait <= 0) return false;
+    this.workBoundary = setTimeout(() => {
+      this.workBoundary = null;
+      this.flush();
+      this.scheduleNarration();
+    }, wait);
+    return true;
+  }
+
+  private finishWorkSpeech(outcome: "played" | "silent" | "interrupted"): void {
+    const update = this.workSpeech;
+    if (!update) return;
+    this.workSpeech = null;
+    const position = playback(this.audio);
+    const heard = this.workTranscript.take(position);
+    if (outcome === "played") this.workQuietUntil = Date.now() + WORK_PLAYBACK_QUIET_MS;
+    else if (this.outbox.length < MAX_NATIVE_OUTBOX) {
+      if (outcome === "interrupted" && position.speech <= this.workPlaybackStart) this.outbox.unshift(update);
+      else if (outcome === "interrupted" && heard && !update.heard) this.outbox.unshift({ ...update, heard: heard.slice(-950) });
+      else if (outcome === "silent" && update.attempt === 0) this.outbox.unshift({ ...update, attempt: 1 });
+    }
+  }
+
   private failNativeAudio(reason = "connection_lost"): void {
     if (this.ended) return;
     this.ended = true;
@@ -821,22 +1019,33 @@ class GeminiLiveSession implements FishAgentSession {
     this.options.callbacks.onDisconnect({ reason });
   }
 
-  private send(message: unknown): void {
-    if (this.ended || !this.linked || this.socket?.readyState !== 1) return;
-    try { this.socket.send(JSON.stringify(message)); } catch { this.socket?.close(4000); }
+  private send(message: unknown): boolean {
+    if (this.ended || !this.linked || this.socket?.readyState !== 1) return false;
+    try {
+      this.socket.send(JSON.stringify(message));
+      return true;
+    } catch {
+      this.socket.close(4000);
+      return false;
+    }
   }
 
   private beginNativeCaller(fence = true): void {
     if (this.muted && fence) return;
     this.nativeRestoringNarration = false;
+    if (!this.nativeCallerActive || this.nativeCallerEnded) this.nativeCallerSequence += 1;
     this.nativeCallerActive = true;
+    this.nativeCallerEnded = false;
+    this.callerReplyUntil = Date.now() + GEMINI_ACTIVITY_STUCK_MS;
     this.narrationRequest = null;
     if (!this.heard) this.heardThisTurn = false;
     this.nativeBackchannelCandidate ||= this.speaking || this.narration.active;
     const droppingNarration = this.narration.generating;
+    const interruptingWork = Boolean(this.workSpeech);
     this.interruptNarration(true);
-    if (this.speaking || (droppingNarration && this.nativeTurnOpen)) {
-      if (fence && (this.nativeTurnOpen || !this.turnDone)) this.nativeInterrupted = true;
+    if (this.speaking || (this.nativeTurnOpen && (droppingNarration || interruptingWork))) {
+      this.finishWorkSpeech("interrupted");
+      if ((fence || interruptingWork) && (this.nativeTurnOpen || !this.turnDone)) this.nativeInterrupted = true;
       this.dropNativeOutput();
     }
   }
@@ -915,17 +1124,17 @@ class GeminiLiveSession implements FishAgentSession {
   }
 
   private scheduleNarration(): void {
-    if (!this.options.native || this.ended || !this.ready || !this.linked || this.nativeCallerQuiet || this.nativeProviderBusy ||
+    if (!this.options.native || this.ended || !this.ready || !this.linked || this.nativeCallerActive || this.nativeCallerQuiet || this.nativeProviderBusy ||
         this.nativeUpdateTurn || this.nativeTurnOpen || this.speaking || this.audio?.idle() === false) return;
     if (this.wentAway) {
       this.rotateNativeSocket();
       return;
     }
-    if (!this.narration.active || this.narration.generating || this.narrationBoundary) return;
+    if (!this.narration.active || this.narration.generating || this.narrationBoundary || this.workBoundary) return;
     this.narrationBoundary = setTimeout(() => {
       this.narrationBoundary = null;
       if (!this.linked || this.ended || !this.narration.active || this.narration.generating || this.speaking ||
-          this.nativeTurnOpen || this.nativeProviderBusy || this.nativeCallerQuiet || this.nativeUpdateTurn || this.wentAway) return;
+          this.nativeTurnOpen || this.nativeProviderBusy || this.nativeCallerActive || this.nativeCallerQuiet || this.nativeUpdateTurn || this.workBoundary || this.wentAway) return;
       this.nativeTurnOpen = true;
       this.nativeRestoringNarration = false;
       this.heardThisTurn = false;

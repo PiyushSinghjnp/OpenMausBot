@@ -2,7 +2,10 @@ import { lstat } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { resolveAcpClientPath } from "./drivers/acp/client-path.ts";
 
-const FILE_CHANGE = /\b(?:create|write|edit|save|modify|delete|remove|move|rename|copy|overwrite|replace|patch|update|generate|put|make)\b[\s\S]*?(?:\b(?:file|folder|directory|workspace|path|document|spreadsheet|pdf)\b|[\\/]|\.[\w-]{1,12}\b)/iu;
+const CHANGE = /\b(?:create|write|edit|save|modify|delete|remove|move|rename|copy|overwrite|replace|patch|update|generate|put|make)\b/iu;
+const EXPLICIT_FILE = /\b(?:files?|folders?|directory|directories|workspace|path|documents?|spreadsheets?|pdf)\b|[\\/]/iu;
+const FILENAME = /\.[\w-]{1,12}\b/u;
+const SAVED_MEMORY = /\b(?:my|the)\s+(?:saved\s+)?(?:[\p{L}\p{N}-]+\s+){0,8}(?:preferences?|memor(?:y|ies))\b/iu;
 const ABSOLUTE_PATH = /["'`]((?:[a-z]:[\\/]|\/)[^"'`\r\n]+)["'`]|(?:^|\s)((?:[a-z]:[\\/]|\/(?!\/))[^\s"'`<>|,;]+)/giu;
 
 export function spokenPaths(text: string): string[] {
@@ -31,7 +34,10 @@ export async function canonicalVoicePath(path: string, workspace: string): Promi
 
 export async function voiceDestinationRefusal(text: string, workspace: string, allowLocalDevice: boolean): Promise<string | null> {
   const paths = spokenPaths(text);
-  if (!paths.length && !FILE_CHANGE.test(text)) return null;
+  const verb = CHANGE.exec(text);
+  const destination = verb ? text.slice(verb.index + verb[0].length) : "";
+  const filenameCandidate = SAVED_MEMORY.test(text) ? destination.replace(/(?<=[\p{Ll}\p{N}])\.(?=\p{Lu}[\p{Ll}]+\s)/gu, ". ") : destination;
+  if (!paths.length && !EXPLICIT_FILE.test(destination) && !FILENAME.test(filenameCandidate)) return null;
   if (allowLocalDevice && paths.length && !text.includes("\\\\")) {
     try {
       await Promise.all(paths.map((path) => canonicalVoicePath(path, workspace)));

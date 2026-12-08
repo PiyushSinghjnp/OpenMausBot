@@ -8,16 +8,27 @@ const duration = String.raw`(?:${span}(?:\s+(?:and\s+)?${span})*|half an? hour)`
 const time = new RegExp(String.raw`\b(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})?|(?:in|after)\s+${duration}|${duration}\s+from now|${day}\s+(?:at\s+)?${clock}|${clock}\s+${day}|at\s+${clock})\b`, "giu");
 const recurring = /\b(?:every|daily|weekly|monthly|annually|recurring)\b|रोज़|प्रतिदिन/iu;
 const explicitZone = /\b(?:[a-z_]+\/[a-z_]+|utc|gmt|ist|est|edt|pst|pdt|cet|cest)\b/iu;
+const reminderCommand = /^(?:(?:please|can you|could you|would you)\s+)*(?:remind me|set (?:an?|my|the) reminder|schedule (?:an?|my|the) reminder)\b/iu;
+const cancelReminder = /^(?:(?:please|can you|could you|would you)\s+)*(?:cancel|stop|delete|remove)\b.*\b(?:reminders?|check[- ]backs?)\b/iu;
+
+export function liveReminderIntent(request: string) {
+  const text = request.trim();
+  const times = [...text.matchAll(time)];
+  const oneTime = reminderCommand.test(text) && !recurring.test(text) && times.length === 1;
+  const cancel = cancelReminder.test(text) && !recurring.test(text) && !/\b(?:all|if|unless|after|later|tomorrow|wait|no|never|actually|talking|thinking|mentioning|draft|proposal|message|change|update|routine)\b/iu.test(text);
+  return { oneTime, receiptRequired: oneTime || cancelReminder.test(text), cancel,
+    ...(oneTime && !/\b(?:if|unless|only when|instead|replace|and also)\b/iu.test(text) ? { when: times[0]![0] } : {}) };
+}
 const normalize = (text: string) => text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim();
 const purposeWords = (text: string) => normalize(text).split(" ").filter(word => word.length > 1 &&
   !/^(?:the|and|then|please|remind|reminder|about|check|notify|for|this|that|when|after|before|with|from|will|should|fixture|cancel|stop|remove|disable|delete|pause)$/u.test(word));
 
-export function identifyLiveCheckBack(request: string, pending: readonly { id: string; note: string }[]): string | undefined {
+export function identifyLiveCheckBack(request: string, pending: readonly { id: string; note: string }[], exactPurpose = false): string | undefined {
   const explicit = pending.filter(({ id }) => request.includes(id));
   if (explicit.length) return explicit.length === 1 ? explicit[0]!.id : undefined;
   const clue = new Set(purposeWords(request));
   const matches = pending.map(entry => ({ id: entry.id, score: new Set(purposeWords(entry.note).filter(word => clue.has(word))).size }))
-    .filter(entry => entry.score > 0).sort((a, b) => b.score - a.score);
+    .filter(entry => entry.score > 0 && (!exactPurpose || entry.score === clue.size)).sort((a, b) => b.score - a.score);
   if (matches[0] && matches[0].score !== matches[1]?.score) return matches[0].id;
 }
 

@@ -118,6 +118,8 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
     const allPackets = () => sockets.flatMap((socket) => socket.sent);
     const toolResponse = (id: string) => allPackets().flatMap((packet) => (packet.toolResponse as { functionResponses: Array<{ id: string; response: { result: string } }> } | undefined)?.functionResponses ?? []).filter((reply) => reply.id === id);
     const workUpdates = () => allPackets().flatMap((packet) => {
+      const realtime = packet.realtimeInput as { text?: string } | undefined;
+      if (realtime?.text) return [{ role: "user", text: realtime.text, speak: true }];
       const content = packet.clientContent as { turns: Array<{ role: string; parts: Array<{ text: string }> }>; turnComplete: boolean } | undefined;
       return content?.turns.flatMap(({ role, parts }) => parts.map(({ text }) => ({ role, text, speak: content.turnComplete }))) ?? [];
     });
@@ -172,7 +174,7 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
     }));
     let conversation = await startCall(bot);
     let serial = 0;
-    type Worker = { workerId: string; taskId: string; ordinal: number; parentWorkerId?: string; name?: string; title?: string; status: string; models: { nextTask?: string }; controls: { cancel: boolean } };
+    type Worker = { workerId: string; taskId: string; ordinal: number; parentWorkerId?: string; name?: string; title?: string; status: string; termination?: string; models: { nextTask?: string }; controls: { cancel: boolean } };
     const ask = async (tool: string, args: Record<string, unknown>, text?: string) => {
       const id = `worker-call-${++serial}`;
       if (text) conversation.speak(text, () => conversation.tool(id, tool, args));
@@ -208,9 +210,12 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
       expect(await ask("revise_task", { workerId: nested.workerId }, `Change the instructions for worker ${nested.ordinal} to ${revision}.`))
         .toContain("accepted the revised instructions");
       await expect.poll(() => existsSync(steerLog) && readFileSync(steerLog, "utf8").includes(revision)).toBe(true);
+      expect(readFileSync(steerLog, "utf8")).toContain("Apply this caller revision to the current assignment only.");
       expect(await ask("cancel_task", {}, `Could you stop only worker ${second.ordinal}?`)).toContain("Cancellation was recorded");
       expect((await workersOf({ workerId: first.workerId })).workers[0]?.status).toBe("running");
-      expect((await workersOf({ workerId: second.workerId })).workers[0]?.status).toBe("cancelled");
+      expect((await workersOf({ workerId: second.workerId })).workers[0]).toMatchObject({
+        status: "cancelled", termination: expect.stringContaining("no adapter confirmation"),
+      });
       expect((await workersOf({ workerId: nested.workerId })).workers[0]?.status).toBe("running");
       const playedBeforeQuestion = conversation.audio.played;
       conversation.speak("What is the color of the sky?");
@@ -218,9 +223,13 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
       expect(conversation.audio.played).toBeGreaterThan(playedBeforeQuestion);
       writeFileSync(gate, "release");
       await expect.poll(async () => (await workersOf({ workerId: first.workerId })).workers[0]?.status, { timeout: 25_000 }).toBe("completed");
-      const outcome = await workersOf({ workerId: first.workerId });
-      expect(outcome.receipt).toContain('"externalActionVerified":false');
       await expect.poll(() => conversation.workUpdates().filter((update) => update.text.includes(first.workerId) && update.text.includes("finished its agent turn")).length).toBe(1);
+      await conversation.stop();
+      conversation = await startCall(bot);
+      const outcome = await workersOf({ terms: "What useful results has the fixture researcher worker delivered?" });
+      expect(outcome.workers.map(worker => worker.workerId)).toEqual([first.workerId]);
+      expect(outcome.receipt).toContain('"externalActionVerified":false');
+      expect(outcome.receipt).toContain('"reportedResult"');
       await conversation.stop();
       conversation = await startCall(await newBot("Unrelated fixture chat"));
       expect((await workersOf({ workerId: first.workerId })).workers).toEqual([]);
@@ -375,7 +384,7 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
       const updates = () => conversation.workUpdates().filter(({ speak, text }) => speak && text.includes("Execution outcome: the agent finished its turn"));
       await expect.poll(() => updates().length, { timeout: 20_000, interval: 20 }).toBe(1);
       expect(updates()[0]?.role).toBe("user");
-      expect(updates()[0]?.text).toContain('Give the caller a spoken update from this work record: "Execution outcome:');
+      expect(updates()[0]?.text).toContain(`Give the caller a spoken update from this work record: "Work request ${work.id}. Execution outcome:`);
       expect((await final())?.text).toContain("do not edit it");
       expect(updates()[0]?.text).not.toContain("UNTRUSTED MODEL REWRITE");
       samples.chatObservedToAudio.push(conversation.answer("The actual report is in chat.") - chatObserved);
@@ -454,7 +463,8 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
     const scheduled = join(harness!.info.dataDir, "check-backs.json");
     try {
       conversation.speak("Please remind me in 20 minutes about the Green Birch reminder.", () => conversation.tool("remind-birch"));
-      await expect.poll(() => conversation.toolResponse("remind-birch")[0]?.response.result).toContain("was accepted");
+      await expect.poll(() => conversation.toolResponse("remind-birch")[0]?.response.result).toContain("scheduler handled this request");
+      conversation.current().receive({ serverContent: { turnComplete: true, interactionStatus: "IDLE" } });
       await expect.poll(() => conversation.relayedCommands.find(({ content }) => content?.includes("runtime-verified effects"))?.content, { timeout: 20_000 }).toContain("check-back");
       const record = JSON.parse(readFileSync(scheduled, "utf8")).checkBacks.find((entry: { threadId: string }) => entry.threadId === bot.activeTaskId);
       expect(record).toMatchObject({ botId: bot.id, threadId: bot.activeTaskId, note: "Please remind me about the Green Birch reminder." });
@@ -462,10 +472,18 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
       expect(receipt).toContain(record.id);
       expect(receipt).toContain(record.zone);
       expect(receipt).toContain(new Date(record.dueAt).toISOString());
+      await expect.poll(() => conversation.workUpdates().some(({ text }) => text.includes(record.id))).toBe(true);
+      conversation.answer("The verified Green Birch reminder is set.");
       conversation.speak("Read the existing Green Birch reminder in chat.", () => conversation.tool("read-birch"));
       await expect.poll(() => conversation.toolResponse("read-birch")[0]?.response.result).toContain("was accepted");
+      conversation.answer("The reminder lookup was accepted.");
       await expect.poll(() => conversation.workUpdates().some(({ text }) => text.includes("No external action was verified")), { timeout: 20_000 }).toBe(true);
+      conversation.answer("The lookup did not change the reminder.");
       expect(JSON.parse(readFileSync(scheduled, "utf8")).checkBacks.map((entry: { id: string }) => entry.id)).toEqual([record.id]);
+      conversation.speak("Cancel the Green Birch reminder.", () => conversation.tool("cancel-birch", "cancel_task", { workerId: "unrelated-worker" }));
+      await expect.poll(() => conversation.toolResponse("cancel-birch")[0]?.response.result).toContain("scheduler handled this request");
+      await expect.poll(() => conversation.relayedCommands.find(({ content }) => content?.includes('"operation":"cancelled"'))?.content).toContain(record.id);
+      expect(JSON.parse(readFileSync(scheduled, "utf8")).checkBacks.some((entry: { id: string }) => entry.id === record.id)).toBe(false);
       const wrong = join(scratch, "Misheard MouseBot folder", "summary.txt");
       conversation.speak(`Create a file at "${wrong}" and write a summary.`, () => conversation.tool("wrong-voice-path"));
       await expect.poll(() => conversation.toolResponse("wrong-voice-path")[0]?.response.result).toContain("full destination");
@@ -499,7 +517,14 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
       await typed("Add the Juniper preference", { action: "append", text: original });
       expect(await recall(bot)).toContain("oolong tea");
       expect(await recall(other)).not.toContain("oolong tea");
-      await typed("Correct the Juniper preference", { action: "supersede", old_text: original, text: updated });
+      const correction = "Update my saved Juniper preference. I now prefer hibiscus instead of oolong.Use the compute agent to save the correction.";
+      writeFileSync(tools, JSON.stringify({ [correction]: [{ server: "agents", name: "memory_update", input: { action: "supersede", old_text: original, text: updated } }] }));
+      const call = await startCall(bot);
+      try {
+        call.speak(correction, () => call.tool("juniper-correction"));
+        await expect.poll(() => call.toolResponse("juniper-correction")[0]?.response.result).toContain("was accepted");
+        await expect.poll(() => call.workUpdates().some(({ text }) => text.includes("Execution outcome:")), { timeout: 20_000 }).toBe(true);
+      } finally { await call.stop(); }
       const corrected = await recall(bot);
       expect(corrected).toContain("hibiscus tea");
       expect(corrected).not.toContain("oolong tea");
@@ -510,6 +535,20 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
     } finally { writeFileSync(tools, ready); }
   }, 120_000);
 
+  it("C10 refuses a spoken out-of-workspace file request before engine dispatch", async () => {
+    const bot = await newBot("Isolated voice file boundary");
+    const call = await startCall(bot);
+    const file = join(scratch, "must-not-be-created.txt");
+    try {
+      call.speak(`Create the empty text file at "${file}".`, () => call.tool("outside-file"));
+      await expect.poll(() => call.toolResponse("outside-file")[0]?.response.result).toContain("No work was started");
+      const rows = await messages(bot.activeTaskId);
+      expect(rows.some(row => row.voiceTurn && row.text?.includes("must-not-be-created"))).toBe(true);
+      expect(rows.some(row => row.role === "user" && row.replyToId)).toBe(false);
+      expect(existsSync(file)).toBe(false);
+    } finally { await call.stop(); }
+  }, 30_000);
+
   it("C04/T09 saves a destination-free spoken report in app-managed chat storage", async () => {
     writeFileSync(gate, "finish");
     const bot = await newBot("Managed report audit");
@@ -517,15 +556,77 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
     try {
       conversation.speak("Prepare a downloadable report in this chat about river drainage.", () => conversation.tool("river-report"));
       await expect.poll(() => conversation.toolResponse("river-report")[0]?.response.result).toContain("was accepted");
-      const findAttachment = async () => (await messages(bot.activeTaskId)).flatMap(row => row.attachments ?? [])
-        .find(item => item.kind === "file" && item.name === "Report.md");
+      const findAttachment = async () => (await messages(bot.activeTaskId)).flatMap(row =>
+        (row.attachments ?? []).map(item => ({ item, messageId: row.id })))
+        .find(({ item }) => item.kind === "file" && item.name === "Report.md");
       await expect.poll(findAttachment, { timeout: 25_000 }).toBeDefined();
-      const attached = (await findAttachment())!;
-      expect(readFileSync(attached.path, "utf8")).toContain("river drainage");
+      const { item: attached, messageId } = (await findAttachment())!;
+      const stored = readFileSync(attached.path, "utf8");
+      expect(stored).toContain("river drainage");
+      const download = await api("POST", `/api/threads/${bot.activeTaskId}/messages/${messageId}/file`, { path: attached.path });
+      expect(download.status).toBe(200);
+      expect(download.headers.get("content-disposition")).toMatch(/^attachment\b/i);
+      expect(await download.text()).toBe(stored);
       const receipt = () => conversation.workUpdates().filter(({ speak, text }) => speak && text.includes("runtime-verified effects") && text.includes("Report.md"));
       await expect.poll(() => receipt().length, { timeout: 20_000 }).toBe(1);
+      expect(receipt()[0]?.text.replace(/\\"/g, '"')).toContain('"operation":"attached"');
+      expect(conversation.workUpdates().filter(({ speak, text }) => speak && text.includes("Work request"))).toHaveLength(1);
+      conversation.answer("The verified report is attached in chat.");
     } finally { await conversation.stop(); }
   }, 60_000);
+
+  it("T09 activates queued report work and attaches it to its own request after hang-up", async () => {
+    rmSync(gate, { force: true });
+    const bot = await newBot("Queued report audit");
+    const conversation = await startCall(bot);
+    let stopped = false;
+    try {
+      conversation.speak("Compare the two fixture summaries.", () => conversation.tool("occupy"));
+      await expect.poll(() => conversation.toolResponse("occupy")[0]?.response.result, { timeout: 20_000 }).toContain("was accepted");
+      await expect.poll(() => busy(bot.id), { timeout: 20_000 }).toBe(true);
+      conversation.answer("The comparison has started.");
+      const request = "Make a downloadable Markdown report about marsh birds in this chat.";
+      conversation.speak(request, () => conversation.tool("queued-report"));
+      await expect.poll(() => conversation.toolResponse("queued-report")[0]?.response.result, { timeout: 20_000 }).toContain("accepted and queued");
+      expect((await messages(bot.activeTaskId)).some(row => row.attachments?.length)).toBe(false);
+      expect(conversation.workUpdates().some(({ text }) => text.includes("Report.md"))).toBe(false);
+      await conversation.stop();
+      stopped = true;
+      writeFileSync(gate, "finish");
+      await expect.poll(async () => {
+        const rows = await messages(bot.activeTaskId);
+        const source = rows.find(row => row.voiceTurn && row.text === request);
+        const work = source && rows.find(row => row.replyToId === source.id);
+        return rows.find(row => work && row.requestMessageId === work.id && row.turnSucceeded && row.attachments?.some(file => file.name === "Report.md"));
+      }, { timeout: 30_000 }).toBeDefined();
+    } finally {
+      writeFileSync(gate, "finish");
+      if (!stopped) await conversation.stop();
+    }
+  }, 85_000);
+
+  it("T09 refuses an unrelated attachment tool call within a spoken arithmetic request", async () => {
+    writeFileSync(gate, "finish");
+    const tools = join(scratch, "compute-tools.json");
+    const original = readFileSync(tools, "utf8");
+    const report = join(scratch, "previous-report.md");
+    writeFileSync(report, "This report belongs to another request.");
+    writeFileSync(tools, JSON.stringify({ ...JSON.parse(original),
+      "Fixture factor pairs": [{ server: "agents", name: "attach_file", input: { path: report } }],
+    }));
+    const bot = await newBot("Spoken attachment boundary");
+    const conversation = await startCall(bot);
+    try {
+      conversation.speak("Fixture factor pairs: compare the factors of 91 and 143.", () => conversation.tool("factors-only"));
+      await expect.poll(() => conversation.toolResponse("factors-only")[0]?.response.result, { timeout: 20_000 }).toContain("was accepted");
+      await expect.poll(async () => JSON.stringify(await messages(bot.activeTaskId)), { timeout: 25_000 })
+        .toContain("The current caller request did not authorize sending an attachment to chat.");
+      expect((await messages(bot.activeTaskId)).some(row => row.attachments?.length)).toBe(false);
+    } finally {
+      writeFileSync(tools, original);
+      await conversation.stop();
+    }
+  }, 65_000);
 
   it("E04 rejoins shared history through a typed follow-up and obeys the typed reply switch", async () => {
     writeFileSync(gate, "finish");
@@ -567,6 +668,7 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
       await expect.poll(() => conversation.toolResponse(id).length, { timeout: 20_000 }).toBe(1);
       samples.receipt.push(performance.now() - submitted);
       expect(conversation.toolResponse(id)[0]?.response.result).toMatch(/was accepted/);
+      conversation.answer("The request was accepted.");
       await expect.poll(() => busy(bot.id), { timeout: 20_000 }).toBe(true);
       const thread = await messages(bot.activeTaskId);
       const source = thread.find((row) => row.voiceTurn && row.text === text);

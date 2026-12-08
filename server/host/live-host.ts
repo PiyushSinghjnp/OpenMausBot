@@ -9,13 +9,14 @@ import { saveLiveMarkdown, wantsManagedMarkdown } from "../live-artifact.ts";
 import { LiveCallController, LiveCallSignedOutError, type LiveCallDeps } from "../live-call-controller.ts";
 import { recordLiveCall, titleLiveCall } from "../live-call-record.ts";
 import { liveHistoryFrom, LiveSessionError, type LiveBot, type LiveHistoryMessage, type LiveVoiceModels } from "../live-call.ts";
+import { liveReminderIntent } from "../live-check-back-intent.ts";
 import { localLiveCodex } from "../live-codex.ts";
 import { createLiveExecutionReceipts, type LiveExecutionEffect, type LiveReceiptScope } from "../live-execution-receipts.ts";
 import { voiceDestinationRefusal } from "../live-file-scope.ts";
 import { createLiveNarrationCheckpoints } from "../live-narration-checkpoints.ts";
 import { liveSessionWiring } from "../live-session-wiring.ts";
 import { liveCallSettings, liveSettingsFor, saveLiveSettings } from "../live-settings.ts";
-import { namesWorker, resolveLiveWorker } from "../live-worker-target.ts";
+import { liveWorkerReadMatches, namesWorker, resolveLiveWorker } from "../live-worker-target.ts";
 import { createLiveWorkerReferences } from "../live-worker-references.ts";
 import { liveReportedResult, type LiveWorkResult } from "../live-work-result.ts";
 import { recallMessages } from "../message-db.ts";
@@ -23,6 +24,8 @@ import { redactSecretsInText } from "../redact.ts";
 import { prerequisiteId } from "../runtime/assignment-control.ts";
 import type { RequestAuth } from "../request-auth.ts";
 import { createLiveRoutes, type LiveRouteDeps } from "../routes/live.ts";
+import { runSpokenCheckBack, type CheckBackToolDeps } from "../routes/check-backs.ts";
+import { workOrigin } from "../peer-provenance.ts";
 import type { SessionRegistry } from "../sessions.ts";
 import { cancelSteeredMessage, isSteeredMessageQueued, queuedSteerSender } from "../steer-queue.ts";
 import type { BotRecord, Message, Store } from "../store.ts";
@@ -89,6 +92,9 @@ interface LiveHostDeps {
   runOwners: Pick<ReturnType<typeof createRunOwners>, "removeRefusal" | "stopRefusal">;
   threadBusy(botId: string, threadId: string): boolean;
   stopThreadForPerson(botId: string, threadId: string, sender?: ResolvedSender): Promise<void>;
+  checkBacks?: CheckBackToolDeps["checkBacks"];
+  checkBackZone?(): string;
+  spokenCheckBackRefusal?(botId: string, threadId: string): string | null;
   personPrompt(threadId: string, sender: ResolvedSender | undefined, text: string): string;
   threadReadableFrom(threadId: string): (other: string) => boolean;
   mayReach(from: string, to: string): boolean;
@@ -134,7 +140,9 @@ export function createLiveHost(deps: LiveHostDeps) {
     if (!task) return {};
     const next = turnSelection(botId, threadId);
     const running = task.busy ? deps.runningModel(threadId) : undefined;
+    const configured = store.bot(botId)?.modelSelection;
     return {
+      configuredTask: configured && redactSecretsInText(modelName(configured), botId),
       nextTask: next && redactSecretsInText(modelName(next), botId),
       runningTask: running && redactSecretsInText(modelName(running), botId),
     };
@@ -180,14 +188,15 @@ export function createLiveHost(deps: LiveHostDeps) {
     const text = (native.source.text ?? "").trim();
     const negative = /\b(?:never|don['\u2019]?t|do not)\b|\u092E\u0924|\u0928\u0939\u0940\u0902/iu.test(text);
     const setup = /(?:^|\b(?:please|can you|could you|would you)\s+)(?:remind|schedule|monitor|watch|check back|follow up|notify|ping me|let me know|tell me when|set up|create|start|change|update|resume|run)\b/iu;
-    const scheduleTerms = /\b(?:remind(?:er)?|schedule|routine|automation|monitor(?:ing)?|watch|check back|follow up|notify|ping me|let me know|tell me when|every|daily|weekly|tomorrow)\b/iu;
+    const scheduleTerms = /\b(?:remind(?:ers?)?|schedules?|routines?|automations?|monitor(?:ing)?|watch(?:ing)?|check[- ]backs?|follow[- ]ups?|notify|ping me|let me know|tell me when|every|daily|weekly|tomorrow)\b|\u092F\u093E\u0926 \u0926\u093F\u0932\u093E/iu;
     const timedRequest = /^(?:every|in|at|tomorrow|when|whenever)\b.{0,100}\b(?:remind me|let me know|notify me|check back|send me|summarize|review)\b/iu;
     const cancel = /(?:^|\b(?:please|can you|could you|would you)\s+)(?:cancel|stop|remove|disable|delete|pause)\b/iu;
     const priorCreation = liveExecution.read({ user: native.row.sender?.id ?? "local-owner", botId: native.botId,
       threadId: native.threadId, requestId: native.row.id }).find(effect => effect.kind === "check-back" && effect.operation === "created")?.effectId;
-    return { id: native.row.id, text, priorCreation,
+    return { id: native.row.id, text, priorCreation, oneTimeReminder: liveReminderIntent(text).oneTime,
       allowsCreate: !negative && (setup.test(text) && scheduleTerms.test(text) || timedRequest.test(text) || /\u092F\u093E\u0926 \u0926\u093F\u0932\u093E/iu.test(text)),
-      allowsCancel: !negative && (cancel.test(text) || /\u092C\u0902\u0926 \u0915\u0930\u094B|\u0930\u0926\u094D\u0926 \u0915\u0930\u094B|\u0930\u094B\u0915\u094B/iu.test(text)),
+      allowsCancel: !negative && (scheduleTerms.test(text) || /\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/iu.test(text)) &&
+        (cancel.test(text) || /\u092C\u0902\u0926 \u0915\u0930\u094B|\u0930\u0926\u094D\u0926 \u0915\u0930\u094B|\u0930\u094B\u0915\u094B/iu.test(text)),
       allowsCancelAll: /\b(?:all|every)\b|\u0938\u092D\u0940|\u0938\u093E\u0930\u0947/iu.test(text),
     };
   }
@@ -207,11 +216,11 @@ export function createLiveHost(deps: LiveHostDeps) {
   const pendingDocuments = new Map<string, Promise<void>>();
   const documentFailures = new Set<string>();
   function ensureVoiceDocument(botId: string, threadId: string, request: Message, terminal: Message): boolean {
+    if (pendingDocuments.has(terminal.id)) return true;
     const source = findNativeVoiceSource(store, threadId, request);
     const { id, text } = terminal;
     if (!terminal.turnSucceeded || terminal.attachments?.length || !text?.trim() || request.requestCancelled ||
         !source?.text || !wantsManagedMarkdown(source.text) || documentFailures.has(id)) return false;
-    if (pendingDocuments.has(id)) return true;
     const scope: LiveReceiptScope = { botId, threadId, user: request.sender?.id ?? "local-owner", requestId: request.id };
     const node = coordinator.inThread(threadId).findLast(row => !row.parentId && row.voiceRequestId === request.id && row.botId === botId);
     if (node && node.status !== "completed") return false;
@@ -222,8 +231,9 @@ export function createLiveHost(deps: LiveHostDeps) {
       if (!currentRequest || currentRequest.requestCancelled || !answer || answer.text !== text || answer.attachments?.length) return;
       const committed = store.patchMessage(threadId, id, { attachments: [attachment] });
       if (committed?.attachments?.some(row => row.path === attachment.path)) {
-        liveExecution.record(scope, { kind: "file", operation: "created", effectId: "Report.md", toolCallId: `live-markdown-${id}` });
-      }
+        liveExecution.record(scope, { kind: "attachment", operation: "attached", effectId: attachment.name, toolCallId: `live-markdown-${id}`,
+          purpose: "Downloadable from the original chat" });
+      } else throw new Error("Could not verify the attachment in the original chat.");
     }).catch(() => {
       if (documentFailures.size >= 200) documentFailures.delete(documentFailures.values().next().value!);
       documentFailures.add(id);
@@ -298,19 +308,48 @@ export function createLiveHost(deps: LiveHostDeps) {
     recentVoiceHistory: liveHistoryFor,
     narrationCheckpoints: createLiveNarrationCheckpoints(deps.dataDir),
     verifiedEffects: liveExecution.read,
+    spokenCheckBack: ({ auth, botId, threadId, callId, sourceId }) => {
+      if (!deps.checkBacks || !deps.spokenCheckBackRefusal || !liveSignedIn(auth) || !deps.visibleFor(auth).thread(threadId) ||
+          (auth.kind === "loopback" && auth.trust === "service")) return;
+      const source = store.activePath(threadId).find(row => row.id === sourceId && row.voiceTurn?.callId === callId && row.role === "user");
+      const actor = auth.kind === "session" ? actorKey(auth) : undefined;
+      if (!source?.text || source.sender?.id !== actor) return;
+      const { when, cancel } = liveReminderIntent(source.text);
+      if (!when && !cancel) return;
+      const scope = { user: actor ?? "local-owner", botId, threadId, requestId: source.id };
+      const effects = liveExecution.read(scope).filter(effect => effect.kind === "check-back");
+      if (effects.length) return { effects: [], error: "This spoken request was already handled. Check its scheduler record in chat." };
+      const result = runSpokenCheckBack({ checkBacks: deps.checkBacks, requireActive: () => {
+        if (!liveSignedIn(auth) || !deps.visibleFor(auth).thread(threadId)) throw new LiveCallSignedOutError();
+      }, botId: () => botId, threadId: () => threadId, refusal: () => deps.spokenCheckBackRefusal!(botId, threadId),
+      zone: () => deps.checkBackZone?.() ?? "UTC", origin: () => workOrigin(source),
+      scopedRequest: () => ({ id: source.id, text: source.text, allowsCreate: Boolean(when), allowsCancel: cancel, allowsCancelAll: false }),
+      committed: (operation, record) => {
+        const effect = { kind: "check-back", operation, effectId: record.id, toolCallId: `check_back-${operation}-${record.id}`,
+          schedule: new Date(record.dueAt).toISOString(), timezone: record.zone, purpose: redactSecretsInText(record.note, botId) } as const;
+        liveExecution.record(scope, effect);
+        effects.push(effect);
+      } }, source.text, when);
+      return { effects, ...("error" in result.body ? { error: result.body.error } : {}) };
+    },
     runtimeResult: ({ auth, botId, threadId, requestId }): LiveWorkResult | undefined => {
       if (!liveSignedIn(auth) || !store.taskByThread(botId, threadId) || !deps.visibleFor(auth).thread(threadId)) return;
       const request = ownLiveRequest(auth, threadId, requestId);
       if (!request) return;
+      const source = findNativeVoiceSource(store, threadId, request)?.text ?? "";
+      const requiresScheduleReceipt = liveReminderIntent(source).receiptRequired;
       if (request.requestCancelled) return { status: "cancelled" };
       const node = coordinator.inThread(threadId).findLast(row => !row.parentId && row.botId === botId && row.voiceRequestId === requestId);
       const terminal = store.activePath(threadId).findLast(row => row.requestMessageId === requestId && row.turnTerminal && !row.from && !row.automation && !row.webhookPost);
       if (terminal && ensureVoiceDocument(botId, threadId, request, terminal)) return { status: "running" };
       if (terminal && documentFailures.has(terminal.id)) return { status: "failed", reportedResult: "The report is in chat. The document attachment could not be verified." };
+      if (terminal?.turnSucceeded && (!node || node.status === "completed") && wantsManagedMarkdown(source) && !terminal.attachments?.length) {
+        return { status: "failed", reportedResult: "The agent turn finished without a verified report attachment. Check the original chat for its response." };
+      }
       if (!node) return terminal?.turnSucceeded === undefined ? undefined
-        : { status: terminal.turnSucceeded ? "completed" : "failed", reportedResult: terminal.text };
+        : { status: terminal.turnSucceeded ? "completed" : "failed", reportedResult: terminal.text, requiresScheduleReceipt };
       if (node.status === "completed" || node.status === "failed" || node.status === "cancelled") {
-        return { status: node.status, reportedResult: node.result || node.outcomeDetail };
+        return { status: node.status, reportedResult: node.result || node.outcomeDetail, requiresScheduleReceipt };
       }
       return { status: "running" };
     },
@@ -327,6 +366,7 @@ export function createLiveHost(deps: LiveHostDeps) {
         const running = deps.directRequest(threadId)?.messageId === line.id;
         const runtime = roots.get(line.id);
         const waiting = store.taskByThread(botId, threadId)?.activity === "waiting-on-you";
+        const requiresScheduleReceipt = liveReminderIntent(findNativeVoiceSource(store, threadId, line)?.text ?? "").receiptRequired;
         const status = line.requestCancelled || runtime?.status === "cancelled" ? "cancelled"
           : runtime?.status === "completed" ? "coordination completed"
             : runtime?.status === "failed" ? "failed"
@@ -334,12 +374,16 @@ export function createLiveHost(deps: LiveHostDeps) {
                 : terminal ? terminal.turnSucceeded ? "agent turn completed" : "agent turn failed" : "outcome uncertain";
         return { taskId: line.id, status,
           ...(taskId ? { effects: liveExecution.read({ user: actor ?? "local-owner", botId, threadId, requestId: line.id }),
-            reportedResult: liveReportedResult(runtime?.status === "completed" || runtime?.status === "failed" ? runtime.result : terminal?.text, botId) } : {}) };
+            ...(requiresScheduleReceipt ? {} : { reportedResult: liveReportedResult(runtime?.status === "completed" || runtime?.status === "failed" ? runtime.result : terminal?.text, botId) }) } : {}) };
       });
       const scoped = liveWorkers(auth, botId, threadId).filter((worker) => !taskId || worker.taskId === taskId);
       const visibleWorkers = new Map(scoped.map(({ workerId, node }) => [workerId, node]));
-      const exact = workerId ?? (workerRef ? resolveLiveWorker(workerRef, scoped)?.workerId : undefined);
-      const candidates = exact || workerRef ? scoped.filter((worker) => worker.workerId === exact) : scoped;
+      const lookingUp = Boolean(workerId || workerRef);
+      const referenced = workerRef ? liveWorkerReadMatches(workerRef, scoped.map(worker => ({
+        ...worker, role: redactSecretsInText(store.bot(worker.node.botId)?.title ?? "", worker.node.botId).slice(0, 120),
+      }))) : scoped;
+      const candidates = workerId ? referenced.filter(worker => worker.workerId === workerId) : referenced;
+      const exact = lookingUp && candidates.length === 1;
       const active = candidates.filter(({ node }) => !["completed", "failed", "cancelled"].includes(node.status));
       const finished = candidates.filter(({ node }) => ["completed", "failed", "cancelled"].includes(node.status));
       const workers = (exact ? candidates : [...active.slice(0, 20), ...finished.slice(-4)]).map(({ node, taskId, workerId, name, title, objective, ordinal }) => {
@@ -367,6 +411,7 @@ export function createLiveHost(deps: LiveHostDeps) {
             resume: Boolean(node.pausedByCaller), revise: unstarted || Boolean(liveWorkerSteering(node)) },
           ...(exact && ["completed", "failed"].includes(node.status) ? {
             reportedResult: redactSecretsInText(node.result, node.botId).slice(0, 1_400), externalActionVerified: false,
+            ...(node.status === "failed" && node.outcomeDetail ? { executionFailure: redactSecretsInText(node.outcomeDetail, node.botId).slice(0, 500) } : {}),
           } : {}),
         };
       });
@@ -374,8 +419,14 @@ export function createLiveHost(deps: LiveHostDeps) {
         counts[node.status] = (counts[node.status] ?? 0) + 1;
         return counts;
       }, {});
+      const pendingAssignments = tasks.some(task => task.status === "running" || task.status === "waiting on workers");
       return { tasks, workers, workerCounts, additionalActiveWorkers: Math.max(0, active.length - 20),
-        ...(workerRef && !exact ? { workerLookup: "No unique match. Ask for the worker number or ID." } : {}) };
+        ...(pendingAssignments && !scoped.length ? { workerDiscovery: "A parent request is still active; no managed worker assignment is recorded yet. Do not infer that it will run without workers." } : {}),
+        ...(lookingUp && !exact ? { workerLookup: candidates.length > 1
+          ? `Multiple assignments match. Use a distinguishing title or ask the caller to choose one of the returned worker numbers (${candidates.length} matches).`
+          : /\b(?:reminders?|check[- ]backs?|schedules?|routines?)\b/iu.test(workerRef ?? "")
+            ? "This lookup searches compute work. For a reminder or schedule request, use delegate with the caller's actual request. A worker ID is unnecessary."
+            : "No matching authorized assignment was found. Use its recorded title, number or ID." } : {}) };
     },
     controlVoiceWorker: async ({ auth, botId, threadId, taskId, workerId, action, text, sourceId }) => {
       const workers = liveWorkers(auth, botId, threadId);
@@ -404,11 +455,12 @@ export function createLiveHost(deps: LiveHostDeps) {
         }
         return action === "pause" ? "That worker's dispatch is paused." : "That worker is eligible for dispatch again.";
       }
-      if (coordinator.reviseQueuedHandoff(node.id, text)) return "The caller's revised instructions were saved for this worker's first turn.";
+      const revision = `Apply this caller revision to the current assignment only. Preserve the bot profile, standing instructions and unrelated assignments.\n\n${text}`;
+      if (coordinator.reviseQueuedHandoff(node.id, revision)) return "The caller's revised instructions were saved for this worker's first turn.";
       const steering = liveWorkerSteering(node);
       if (!steering) return "This worker cannot accept a revision in its current engine or state.";
       if (!coordinator.recordHandoffRevision(node.id, sourceId, "submitted")) return "No new revision was submitted. Check the worker's last revision.";
-      const result = await steering.adapter.steer!(node.threadId, personPrompt(node.threadId, messageSender(auth), text)).catch(() => "indeterminate" as const);
+      const result = await steering.adapter.steer!(node.threadId, personPrompt(node.threadId, messageSender(auth), revision)).catch(() => "indeterminate" as const);
       if (deps.generation(node.threadId) !== steering.generation || result === "indeterminate") {
         coordinator.recordHandoffRevision(node.id, sourceId, "uncertain");
         return "Revision outcome is uncertain. Check the worker before retrying.";
@@ -532,9 +584,17 @@ export function createLiveHost(deps: LiveHostDeps) {
       const identity = JSON.stringify({ ordinal: worker.ordinal, title: worker.title ?? worker.name, workerId: worker.workerId });
       if (node.status === "completed") return `Worker ${identity} finished its agent turn.`;
       if (node.outcome === "dependency_failed") return `Worker ${identity} could not run because a prerequisite failed or was cancelled.`;
-      if (node.status === "failed") return `Worker ${identity} failed its assigned turn.`;
+      if (node.status === "failed") return `Worker ${identity} failed its assigned turn${/\b(?:auth|authentication)\b/iu.test(node.outcomeDetail ?? "") ? " because its execution engine could not authenticate" : ""}.`;
       if (node.status === "cancelled") return `Worker ${identity} was cancelled.`;
     });
+  }
+
+  function finishVoiceDocumentForAssignment(node: HandoffView): void {
+    if (node.parentId || node.status !== "completed" || !node.voiceRequestId) return;
+    const path = store.activePath(node.threadId);
+    const request = path.find(row => row.id === node.voiceRequestId);
+    const terminal = path.findLast(row => row.requestMessageId === request?.id && row.turnTerminal && !row.from && !row.automation && !row.webhookPost);
+    if (request && terminal) ensureVoiceDocument(node.botId, node.threadId, request, terminal);
   }
 
   const routes = createLiveRoutes({
@@ -556,5 +616,5 @@ export function createLiveHost(deps: LiveHostDeps) {
       return liveSettingsFor(cfg);
     },
   });
-  return { calls: liveCalls, routes, reportLiveWorker, nativeRequestAt, voiceScheduleScope, recordLiveEffect };
+  return { calls: liveCalls, routes, reportLiveWorker, finishVoiceDocumentForAssignment, nativeRequestAt, voiceScheduleScope, recordLiveEffect };
 }

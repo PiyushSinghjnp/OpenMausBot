@@ -84,7 +84,7 @@ export class LiveCallController {
     const text = update(call.auth);
     if (!text) return;
     rememberNativeId(call.native.reportedWorkers, workerId);
-    this.append(call, "commentary", text, null);
+    this.append(call, "thinking", text, null);
   }
 
   runtimeChanged(threadId: string): void {

@@ -11,7 +11,8 @@ export type ToolCall = { id?: string; name?: string; args?: Record<string, unkno
 export type Outgoing = { toolResponse: unknown; callId: string; text: string } | {
   clientContent: { turns: { role: "user" | "model"; parts: { text: string }[] }[]; turnComplete: boolean };
   typedRequest?: string;
-};
+  quietWork?: true;
+} | { workSpeech: string; attempt: number; heard?: string };
 
 /** The part of the browser WebSocket a call uses. */
 export interface GeminiSocket {
@@ -46,6 +47,7 @@ export type ServerMessage = {
     interimInputTranscription?: { text?: string };
     outputTranscription?: { text?: string };
     interactionStatus?: string;
+    waitingForInput?: boolean;
     interrupted?: boolean;
     generationComplete?: boolean;
     turnComplete?: boolean;
@@ -83,9 +85,9 @@ export function parseMessage(data: unknown, native?: boolean): ServerMessage | n
 }
 
 
-export function nativeToolResponse(call: ToolCall, text: string): Outgoing | undefined {
+export function nativeToolResponse(call: ToolCall, text: string, scheduling: "WHEN_IDLE" | "SILENT" = "WHEN_IDLE"): Outgoing | undefined {
   if (!call.id || !call.name) return;
-  return { toolResponse: { functionResponses: [{ id: call.id, name: call.name, scheduling: "WHEN_IDLE", response: { result: text } }] }, callId: call.id, text };
+  return { toolResponse: { functionResponses: [{ id: call.id, name: call.name, scheduling, response: { result: text } }] }, callId: call.id, text };
 }
 
 

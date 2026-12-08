@@ -41,11 +41,11 @@ class MockContext {
 }
 
 class MockWorklet {
-  port = { onmessage: null as ((event: { data: Float32Array }) => void) | null, close: vi.fn() };
+  port = { onmessage: null as ((event: { data: Float32Array | { samples: Float32Array; epoch: number } }) => void) | null, close: vi.fn(), postMessage: vi.fn() };
   connect = vi.fn();
   disconnect = vi.fn();
   constructor() { worklets.push(this); }
-  samples(data: Float32Array) { this.port.onmessage?.({ data }); }
+  samples(samples: Float32Array, epoch = 0) { this.port.onmessage?.({ data: { samples, epoch } }); }
 }
 
 const contexts: MockContext[] = [];
@@ -95,6 +95,11 @@ describe("native Gemini audio graph", () => {
     expect(audio.idle()).toBe(false);
     audio.setMicEnabled?.(true);
     expect(f.track.enabled).toBe(true);
+    const epoch = f.worklet().port.postMessage.mock.lastCall?.[0];
+    f.worklet().samples(samples);
+    expect(capture).toHaveBeenCalledTimes(1);
+    f.worklet().samples(samples, epoch);
+    expect(capture).toHaveBeenCalledTimes(2);
     audio.close();
     expect(f.track.stop).toHaveBeenCalledTimes(1);
     expect(f.worklet().port.onmessage).toBeNull();

@@ -48,6 +48,8 @@ export interface LiveCallDeps {
   recentVoiceHistory?(threadId: string): readonly { role: "user" | "assistant"; text: string }[];
   verifiedEffects?(scope: LiveReceiptScope): readonly LiveExecutionEffect[];
   runtimeResult?(input: { auth: RequestAuth; botId: string; threadId: string; requestId: string }): LiveWorkResult | undefined;
+  spokenCheckBack?(input: { auth: RequestAuth; botId: string; threadId: string; callId: string; sourceId: string }):
+    { effects: LiveExecutionEffect[]; error?: string } | undefined;
   scopedTasks?(input: { auth: RequestAuth; botId: string; threadId: string; taskId?: string; workerId?: string; workerRef?: string }): unknown;
   cancelVoiceTask?(input: { auth: RequestAuth; botId: string; threadId: string; taskId: string; queued: boolean }): Promise<string>;
   reviseVoiceTask?(input: { auth: RequestAuth; botId: string; threadId: string; taskId: string; text: string }): Promise<string>;

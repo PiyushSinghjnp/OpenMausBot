@@ -6,6 +6,7 @@ import { LIVE_STANDBY_IDLE_SECONDS_DEFAULT, resolveLiveHistoryLimits } from "../
 import { redactSecretsInText } from "./redact.ts";
 
 export interface LiveVoiceModels {
+  configuredTask?: string;
   nextTask?: string;
   runningTask?: string;
 }
@@ -14,6 +15,7 @@ export function liveVoiceModelFacts(voiceModel: string, models?: LiveVoiceModels
   const label = (value: string | undefined) => value ? redactSecretsInText(value).slice(0, 180) : undefined;
   return JSON.stringify({
     voiceModel: label(voiceModel),
+    configuredBotModel: label(models?.configuredTask),
     modelForNewChatWork: label(models?.nextTask),
     modelRunningChatWork: label(models?.runningTask),
   });

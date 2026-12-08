@@ -16,6 +16,7 @@ const SESSION: LiveGeminiSession = {
 class FakeSocket implements GeminiSocket {
   binaryType = "blob";
   readyState = 0;
+  bufferedAmount = 0;
   sent: Array<Record<string, any>> = [];
   closed: number | null = null;
   onopen: ((event: unknown) => void) | null = null;
@@ -41,6 +42,7 @@ class FakeAudio implements GeminiAudio {
   closed = false;
   mic: ((pcm: ArrayBuffer) => void) | null = null;
   micDropped = 0;
+  setMicEnabled = vi.fn();
   passageSeconds = 0;
   heard = 0;
   constructor(readonly denied = false, readonly micGate?: Promise<void>) {}
@@ -599,9 +601,11 @@ describe("native Gemini 4 speech", () => {
       expect(t.delegate).toHaveBeenCalledExactlyOnceWith({}, { callId: "work-1" });
       expect(t.callbacks.onUserTranscript).toHaveBeenLastCalledWith({ final: true, text: "Use only the approved file.", segmentId: "s0" });
       expect(t.socket().sent).toContainEqual({ toolResponse: { functionResponses: [{ id: "work-1", name: FISH_DELEGATE_TOOL, scheduling: "WHEN_IDLE", response: { result: "On it." } }] } });
-      expect(t.socket().sent).toContainEqual({ clientContent: { turns: [{ role: "user", parts: [{
+      expect(t.socket().sent.some(event => event.realtimeInput?.text)).toBe(false);
+      t.socket().receive({ serverContent: { turnComplete: true, interactionStatus: "IDLE" } });
+      expect(t.socket().sent).toContainEqual({ realtimeInput: {
         text: `${LIVE_VOICE_CONTEXT_PREFIX} Give the caller a spoken update from this work record: "A previous task finished."`,
-      }] }], turnComplete: true } });
+      } });
     } finally {
       await session.end();
     }
@@ -635,20 +639,257 @@ describe("native Gemini 4 speech", () => {
     }
   });
 
+  it("keeps capturing across socket recovery and never sends audio captured before mute or hang-up", async () => {
+    vi.useFakeTimers();
+    const t = harness({ native: true });
+    const session = await t.connect();
+    const packets = (socket: FakeSocket) => socket.sent.flatMap(event => event.realtimeInput?.audio ? [event.realtimeInput.audio.data] : []);
+    const frame = (sample: number) => t.audio().mic!(new Int16Array([sample]).buffer);
+    const reconnect = async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+      t.socket().open();
+      t.socket().receive({ setupComplete: {}, sessionResumptionUpdate: { resumable: true, newHandle: "after-reconnect" } });
+    };
+    try {
+      const original = t.socket();
+      original.receive({ sessionResumptionUpdate: { resumable: true, newHandle: "before-reconnect" } });
+      frame(1);
+      original.drop();
+      frame(2);
+      frame(3);
+      expect(t.audio().setMicEnabled).not.toHaveBeenCalledWith(false);
+      expect(packets(original)).toEqual([btoa("\x01\x00")]);
+      await reconnect();
+      frame(4);
+      expect(packets(t.socket())).toEqual([btoa("\x02\x00"), btoa("\x03\x00"), btoa("\x04\x00")]);
+      t.socket().drop();
+      frame(5);
+      await session.setMicMuted(true);
+      frame(6);
+      await reconnect();
+      expect(packets(t.socket())).toEqual([]);
+      await session.setMicMuted(false);
+      frame(7);
+      expect(packets(t.socket())).toEqual([btoa("\x07\x00")]);
+      t.socket().drop();
+      await session.setMicMuted(true);
+      await session.setMicMuted(false);
+      expect(t.audio().setMicEnabled).toHaveBeenLastCalledWith(true);
+      frame(8);
+      await session.end();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(t.sockets).toHaveLength(3);
+    } finally { await session.end(); vi.useRealTimers(); }
+  });
+
+  it("drains queued PCM without a new capture event and retries only the unsent head after a socket write failure", async () => {
+    vi.useFakeTimers();
+    const t = harness({ native: true });
+    const session = await t.connect();
+    const frames = (socket: FakeSocket) => socket.sent.flatMap(packet => packet.realtimeInput?.audio?.data ?? []);
+    const capture = (sample: number) => t.audio().mic!(new Int16Array([sample]).buffer);
+    const a = t.socket();
+    try {
+      a.receive({ sessionResumptionUpdate: { resumable: true, newHandle: "pcm-resume" } });
+      capture(1);
+      a.bufferedAmount = 100_000;
+      capture(2);
+      a.bufferedAmount = 0;
+      await vi.advanceTimersByTimeAsync(41);
+      expect(frames(a)).toEqual([btoa("\x01\x00"), btoa("\x02\x00")]);
+      const send = vi.spyOn(a, "send").mockImplementationOnce(() => { throw new Error("socket write did not enqueue"); });
+      capture(3);
+      expect(a.closed).toBe(4000);
+      expect(send).toHaveBeenCalledTimes(1);
+      a.drop(4000);
+      capture(4);
+      await vi.advanceTimersByTimeAsync(1000);
+      t.socket().open();
+      t.socket().receive({ setupComplete: {} });
+      expect(frames(a)).toHaveLength(2);
+      expect(frames(t.socket())).toEqual([btoa("\x03\x00"), btoa("\x04\x00")]);
+      t.socket().bufferedAmount = 100_000;
+      capture(5);
+      await session.end();
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(frames(t.socket())).toHaveLength(2);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { await session.end(); vi.useRealTimers(); }
+  });
+
+  it("gives Gemini recovered speech before pending notifications even when the utterance ended during a long reconnect", async () => {
+    vi.useFakeTimers();
+    const t = harness({ native: true });
+    const session = await t.connect();
+    try {
+      t.socket().receive({ sessionResumptionUpdate: { resumable: true, newHandle: "queued-speech" } });
+      t.socket().drop();
+      t.audio().mic!(new Int16Array(640).fill(800).buffer);
+      session.sendWorkUpdate?.("The earlier assignment is done.", true);
+      await vi.advanceTimersByTimeAsync(3000);
+      const socket = t.socket();
+      socket.open();
+      socket.receive({ setupComplete: {} });
+      expect(socket.sent.filter(entry => entry.realtimeInput)).toEqual([expect.objectContaining({ realtimeInput: { audio: expect.anything() } })]);
+      socket.receive({ voiceActivity: { type: "ACTIVITY_START" } });
+      socket.receive({ voiceActivity: { type: "ACTIVITY_END" }, serverContent: { inputTranscription: { text: "Which word rhymes with night?" } } });
+      socket.receive({ serverContent: { ...audio, outputTranscription: { text: "Light." }, turnComplete: true, interactionStatus: "IDLE" } });
+      t.audio().finish();
+      await vi.advanceTimersByTimeAsync(900);
+      expect(socket.sent.filter(entry => entry.realtimeInput?.text)).toHaveLength(1);
+      expect(t.callbacks.onUserTranscript).toHaveBeenLastCalledWith({ segmentId: "s0", final: true, text: "Which word rhymes with night?" });
+    } finally { await session.end(); vi.useRealTimers(); }
+  });
+
+  it("fences a pending announcement before its first audio when the caller cuts in", async () => {
+    vi.useFakeTimers();
+    const t = harness({ native: true });
+    const session = await t.connect();
+    const socket = t.socket();
+    const updates = () => socket.sent.flatMap(entry => entry.realtimeInput?.text ?? []);
+    try {
+      session.sendWorkUpdate?.("request alpha: The report is attached.", true);
+      socket.receive({ voiceActivity: { type: "ACTIVITY_START" } });
+      socket.receive({ serverContent: { ...audio, outputTranscription: { text: "Late report announcement." } } });
+      expect(t.audio().played).toEqual([]);
+      socket.receive({ serverContent: { interrupted: true } });
+      socket.receive({ serverContent: { turnComplete: true, interactionStatus: "IDLE" } });
+      socket.receive({ voiceActivity: { type: "ACTIVITY_END" } });
+      await vi.advanceTimersByTimeAsync(800);
+      expect(updates()).toHaveLength(1);
+      socket.receive({ serverContent: { ...audio, outputTranscription: { text: "Saturn." }, turnComplete: true, interactionStatus: "IDLE" } });
+      t.audio().finish();
+      expect(t.audio().played).toHaveLength(1);
+      expect(t.callbacks.onUserTranscript).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(450);
+      expect(updates()).toHaveLength(1);
+      socket.receive({ serverContent: { inputTranscription: { text: "Which planet has rings?" } } });
+      await vi.advanceTimersByTimeAsync(450);
+      expect(updates()).toEqual([updates()[0], updates()[0]]);
+      expect(updates()[0]).toContain("request alpha");
+      expect(t.callbacks.onUserTranscript).toHaveBeenLastCalledWith({ segmentId: "s0", final: true, text: "Which planet has rings?" });
+      expect(t.callbacks.onAgentResponseFinal.mock.calls.map(([event]) => event.text)).toEqual(["Saturn."]);
+    } finally { await session.end(); vi.useRealTimers(); }
+  });
+
   it("gives each spoken work update its own idle turn", async () => {
+    vi.useFakeTimers();
     const t = harness({ native: true });
     const session = await t.connect();
     try {
       session.sendWorkUpdate?.("First result", true);
       session.sendWorkUpdate?.("Second result", true);
-      const updates = () => t.socket().sent.filter((entry) => "clientContent" in entry);
+      const updates = () => t.socket().sent.filter((entry) => "realtimeInput" in entry);
       expect(updates()).toHaveLength(1);
       t.socket().receive({ serverContent: { ...audio, turnComplete: true, outputTranscription: { text: "The first result is ready." } } });
       expect(updates()).toHaveLength(1);
       t.audio().finish();
+      expect(updates()).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(450);
       expect(updates()).toHaveLength(2);
     } finally {
       await session.end();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["provider activity", "microphone signal"])("returns a delayed acceptance as quiet context after the caller moves on (%s)", async (signal) => {
+    vi.useFakeTimers();
+    const t = harness({ native: true });
+    const session = await t.connect();
+    const receipt = Promise.withResolvers<string>();
+    t.delegate.mockImplementationOnce(() => receipt.promise);
+    try {
+      t.socket().receive({ voiceActivity: { type: "ACTIVITY_START" } });
+      t.socket().receive({ toolCall: { functionCalls: [{ id: "background", name: FISH_DELEGATE_TOOL }] } });
+      t.socket().receive({ voiceActivity: { type: "ACTIVITY_END" }, serverContent: { inputTranscription: { text: "Use the worker to compare the reports." } } });
+      await vi.advanceTimersByTimeAsync(450);
+      expect(t.delegate).toHaveBeenCalledTimes(1);
+      if (signal === "provider activity") t.socket().receive({ voiceActivity: { type: "ACTIVITY_START" } });
+      else t.audio().mic!(new Int16Array(640).fill(600).buffer);
+      receipt.resolve("Task background-id was accepted. Acknowledge that it was accepted and wait for the result.");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(t.socket().sent.at(-1)).toMatchObject({ toolResponse: { functionResponses: [{
+        id: "background", scheduling: "SILENT", response: { result: expect.stringContaining("Task background-id was accepted.") },
+      }] } });
+      expect(t.socket().sent.at(-1)?.toolResponse.functionResponses[0].response.result).not.toContain("Acknowledge");
+    } finally { await session.end(); vi.useRealTimers(); }
+  });
+
+  it("retries a text-only work reply once and gives the next result its own audible turn", async () => {
+    vi.useFakeTimers();
+    const t = harness({ native: true });
+    const session = await t.connect();
+    try {
+      const updates = () => t.socket().sent.filter(entry => "realtimeInput" in entry);
+      session.sendWorkUpdate?.("The answer is 1,008.", true);
+      session.sendWorkUpdate?.("The report is available.", true);
+      t.socket().receive({ serverContent: { turnComplete: true, interactionStatus: "IDLE", outputTranscription: { text: "The answer is 1,008." } } });
+      expect(updates()).toHaveLength(2);
+      expect(updates()[1]).toEqual(updates()[0]);
+      t.socket().receive({ serverContent: { ...audio, turnComplete: true, interactionStatus: "IDLE", outputTranscription: { text: "The answer is 1,008." } } });
+      expect(updates()).toHaveLength(2);
+      t.audio().finish();
+      await vi.advanceTimersByTimeAsync(450);
+      expect(updates()).toHaveLength(3);
+      expect(JSON.stringify(updates()[2])).toContain("The report is available.");
+      expect(t.callbacks.onAgentResponseFinal).toHaveBeenCalledTimes(1);
+    } finally { await session.end(); vi.useRealTimers(); }
+  });
+
+  it("sends every caller frame and prioritizes consecutive turns over queued, interrupted work", async () => {
+    vi.useFakeTimers();
+    const t = harness({ native: true });
+    const session = await t.connect();
+    const sent = () => t.socket().sent.flatMap(event => event.realtimeInput?.text ? [event.realtimeInput.text as string] : []);
+    const mic = new Int16Array(640).fill(600).buffer;
+    const speak = (text: string) => {
+      t.socket().receive({ voiceActivity: { type: "ACTIVITY_START" } });
+      for (let i = 0; i < 20; i++) t.audio().mic!(mic);
+      t.socket().receive({ voiceActivity: { type: "ACTIVITY_END" }, serverContent: { inputTranscription: { text } } });
+    };
+    const answer = (text: string) => {
+      t.socket().receive({ serverContent: { ...audio, outputTranscription: { text }, turnComplete: true, interactionStatus: "IDLE" } });
+      t.audio().finish();
+    };
+    try {
+      t.audio().passageSeconds = 1;
+      t.audio().mic!(mic);
+      session.sendWorkUpdate?.("First result: 143 is eleven times thirteen.", true);
+      expect(sent()).toHaveLength(0);
+      speak("What is the capital of Australia?");
+      await vi.advanceTimersByTimeAsync(450);
+      expect(sent()).toHaveLength(0);
+      answer("Canberra.");
+      await vi.advanceTimersByTimeAsync(450);
+      expect(sent()).toHaveLength(1);
+      t.socket().receive({ serverContent: { ...audio, outputTranscription: { text: "The first result is" } } });
+      session.sendWorkUpdate?.("Second result: the report is attached.", true);
+      speak("What colour is a ripe lime?");
+      expect(t.audio().idle()).toBe(true);
+      t.socket().receive({ serverContent: { interrupted: true } });
+      t.socket().receive({ serverContent: { ...audio, outputTranscription: { text: "stale" }, turnComplete: true } });
+      await vi.advanceTimersByTimeAsync(450);
+      expect(sent()).toHaveLength(1);
+      answer("Green.");
+      await vi.advanceTimersByTimeAsync(450);
+      expect(sent()[1]).toBe(sent()[0]);
+      answer("143 is eleven times thirteen.");
+      await vi.advanceTimersByTimeAsync(450);
+      expect(sent()).toHaveLength(3);
+      expect(sent()[2]).toContain("report is attached");
+      answer("The report is attached in chat.");
+      expect(t.socket().sent.filter(event => event.realtimeInput?.audio)).toHaveLength(41);
+      expect(t.callbacks.onUserTranscript.mock.calls.flatMap(([event]) => event.final ? [event.text] : [])).toEqual([
+        "What is the capital of Australia?", "What colour is a ripe lime?",
+      ]);
+      expect(t.callbacks.onAgentResponseFinal.mock.calls.map(([event]) => event.text)).toEqual([
+        "Canberra.", "Green.", "143 is eleven times thirteen.", "The report is attached in chat.",
+      ]);
+    } finally {
+      await session.end();
+      expect(vi.getTimerCount()).toBe(0);
+      vi.useRealTimers();
     }
   });
 });
@@ -768,6 +1009,7 @@ describe("a Gemini Live session", () => {
     expect(t.audio().micDropped).toBe(0);
     await session.setMicMuted(false);
     expect(t.audio().micDropped, "audio buffered while muted is dropped on unmute").toBe(1);
+    expect(t.audio().setMicEnabled).not.toHaveBeenCalled();
     t.audio().mic!(new Int16Array([1]).buffer);
     expect(t.socket().sent).toHaveLength(sent + 1);
   });

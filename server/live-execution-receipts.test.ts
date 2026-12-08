@@ -7,7 +7,9 @@ import { authorizeVoiceWrite, spokenPaths, voiceDestinationRefusal } from "./liv
 import { allowsAcpVoiceEdit, answerClientFileRequest } from "./drivers/acp/client-file-request.ts";
 import { createLiveNarrationCheckpoints, narrationCheckpointSchema } from "./live-narration-checkpoints.ts";
 import { createLiveWorkerReferences } from "./live-worker-references.ts";
-import { wantsManagedMarkdown } from "./live-artifact.ts";
+import { nativeWorkUpdate } from "./live-work-result.ts";
+import { liveReminderIntent } from "./live-check-back-intent.ts";
+import { authorizesSpokenAttachment, wantsManagedMarkdown } from "./live-artifact.ts";
 import { createLiveWorkerEffectVerifier } from "./host/live-host.ts";
 import type { Message } from "./store.ts";
 
@@ -15,6 +17,13 @@ const scope = { user: "caller", botId: "bot", threadId: "thread", requestId: "re
 let fixture: string;
 beforeEach(() => { fixture = mkdtempSync(join(realpathSync.native(tmpdir()), "omb-live-action-")); });
 afterEach(() => rmSync(fixture, { recursive: true, force: true }));
+
+it("requires attachment authorization from the current spoken request", () => {
+  expect(authorizesSpokenAttachment("Compare the factor pairs of 91 and 143.")).toBe(false);
+  expect(authorizesSpokenAttachment("Do not attach my previous report.")).toBe(false);
+  expect(authorizesSpokenAttachment("Prepare a downloadable report in this chat.")).toBe(true);
+  expect(authorizesSpokenAttachment("Please attach the PDF to this chat.")).toBe(true);
+});
 
 it("persists one verified effect through restart and rejects reads under different scope", () => {
   const effect = { kind: "check-back", operation: "created", effectId: "committed-1", toolCallId: "check-1", schedule: "2026-12-08T09:00:00Z", timezone: "Asia/Kolkata" } as const;
@@ -40,6 +49,30 @@ it("keeps spoken worker references across restarts, removals and visibility chan
   for (const key of ["user", "botId", "threadId"] as const) {
     expect(restarted({ ...scope, [key]: "other" }, ["c"]).get("c")).toBe(1);
   }
+});
+
+it("keeps the computed answer and excludes unverified reminder claims from spoken work data", () => {
+  const result = nativeWorkUpdate({ status: "completed",
+    reportedResult: "The answer is 1,008.\nReminder set for 8:10 PM. The previous alarm will still fire." }, [], scope.botId);
+  expect(result).toContain("The answer is 1,008.");
+  expect(result).toContain("No external action was verified.");
+  expect(result).not.toContain("8:10 PM");
+  expect(result).not.toContain("will still fire");
+});
+
+it("uses only scheduler records for an explicit one-time reminder or specific reminder cancellation", () => {
+  expect(liveReminderIntent("Remind me in 20 minutes about the Juniper desk test.")).toMatchObject({ oneTime: true, receiptRequired: true, when: "in 20 minutes" });
+  expect(liveReminderIntent("Remind me every day at 8 pm.").oneTime).toBe(false);
+  expect(liveReminderIntent("Remind me how to solve equations.").receiptRequired).toBe(false);
+  expect(liveReminderIntent("Cancel the Juniper desk test reminder.").receiptRequired).toBe(true);
+  expect(liveReminderIntent("Stop talking about the Juniper desk test reminder.").cancel).toBe(false);
+  const result = { status: "completed", reportedResult: "It fires in this chat. Reminder id aut_forged.", requiresScheduleReceipt: true } as const;
+  expect(nativeWorkUpdate(result, [], scope.botId)).toContain("The scheduler did not confirm");
+  const effect = { kind: "check-back", operation: "created", effectId: "real-reminder", toolCallId: "schedule", schedule: "2026-12-08T09:00:00Z", timezone: "Asia/Kolkata" } as const;
+  const verified = nativeWorkUpdate(result, [effect], scope.botId);
+  expect(verified).toContain("real-reminder");
+  expect(verified).toContain("Asia/Kolkata");
+  expect(verified).not.toContain("aut_forged");
 });
 
 it("requires a real worker receipt under the canonical caller and request before releasing verified work", () => {
@@ -72,6 +105,12 @@ it("recognizes a managed document request without granting a guessed path or for
 });
 
 describe("spoken file authorization", () => {
+  it("allows a saved preference correction with joined speech fragments and still refuses an external write", async () => {
+    const correction = "Update my saved Juniper desk test preference. I now prefer peppermint tea instead of hibiscus.Use the compute agent to save the correction.";
+    expect(await voiceDestinationRefusal(correction, fixture, true)).toBeNull();
+    expect(await voiceDestinationRefusal(`${correction} Write the correction to an outside file.`, fixture, true)).toContain("No work was started");
+    await expect(authorizeVoiceWrite("preference.txt", fixture, [])).rejects.toThrow("not authorized");
+  });
   it("blocks the misheard path, traversal, other device and redirected directory before writing", async () => {
     const authorized = join(fixture, "OpenMausBot.fixture");
     const misheard = join(fixture, "MouseBot.fixture");

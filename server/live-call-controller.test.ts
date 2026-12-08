@@ -771,6 +771,23 @@ describe("LiveCallController lifecycle", () => {
       await t.controller.shutdown();
     });
 
+    it("reports a native compute budget refusal without exposing backend error text or retrying", async () => {
+      const send = vi.fn(async () => { throw Object.assign(new Error("private diagnostic"), { body: { code: "spend_cap" } }); });
+      const t = gemini({ send, recordVoice: ({ segmentId }) => `row-${segmentId}` });
+      t.settings.endpoint = { ...GEMINI, model: "gemini-4-live" };
+      await t.controller.start({ auth: owner, ...BOT, client: "web", nativeGemini: true });
+      try {
+        const relay = t.relay();
+        relay.receive([{ type: "connected" }, { type: "heard", segmentId: "task", text: "Compare the two estimates.", startMs: 0, endMs: 1 },
+          { type: "delegate", id: "voice-tool-0", segmentId: "task", atMs: 2 }]);
+        await vi.advanceTimersByTimeAsync(0);
+        const response = (await relay.poll(0)).commands;
+        expect(response).toMatchObject([{ kind: "receipt", content: "The configured compute budget prevented dispatch. The task was not started." }]);
+        expect(JSON.stringify(response)).not.toContain("private diagnostic");
+        expect(send).toHaveBeenCalledTimes(1);
+      } finally { await t.controller.shutdown(); }
+    });
+
     it("keeps the native task open through an idle chat and reports the coordinator's failure once", async () => {
       let state: "running" | "failed" = "running";
       const t = gemini({ runtimeResult: () => ({ status: state, reportedResult: state === "failed" ? "The provider timed out." : undefined }),

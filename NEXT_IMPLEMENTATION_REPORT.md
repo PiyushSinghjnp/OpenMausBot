@@ -76,3 +76,13 @@ pnpm exec vitest run server/drivers/agents-catalog-wire.test.ts server/drivers/a
 ```
 
 Review the generated diff before committing it. Shared source can still conflict when both repositories edit the same code or when either repository moves a file the other changes.
+
+## Concurrent Live desktop verification
+
+The Windows desktop follow-up used a disposable build, prerecorded microphone input, Gemini 4 Live for speech, and OpenCode with DeepSeek V4.1 Flash Free for compute. The current branch is `dev/remaining-live-upgrade`.
+
+- Microphone capture stays active through socket replacement. The adapter drains bounded unsent audio in order and gives the current caller turn priority over work announcements. In the final desktop call, two OpenCode workers ran concurrently. Gemini answered an unrelated question without adding a work acknowledgement, recovered from a forced reconnect, and answered the next question in Hinglish. Provider activity to playback stop measured 3.3–6.4 ms. Brief overlap before detection was still audible. The original missing Hinglish transcript remains inconclusive.
+- Gemini read a completed worker's stored result after an exact-title lookup. A shared name returned both authorized assignments for clarification. Gated application tests verified targeted cancellation and scoped revision. Adapter-confirmed OpenCode process termination remains unverified.
+- OpenCode produced a short Markdown report that downloaded from the original chat with HTTP 200. Gemini automatically announced the verified attachment, with 820 ms from the work update to scheduled playback. Tests also verified attachment delivery after hang-up for a queued request and refusal of an unrelated attachment during arithmetic.
+
+The focused regression passed 562 tests. The final focused update passed 92 tests, and all 14 Live application integration cases passed. The final backend-only rerun passed the four selected worker and artifact cases. Type checking, lint, renderer build and server build passed. The desktop copy was closed and its copied credentials were removed.

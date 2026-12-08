@@ -102,7 +102,7 @@ describe("a Gemini Live call's token", () => {
     expect(body.bidiGenerateContentSetup.systemInstruction.parts[0].text).toContain('"voiceModel":"gemini-4-live","modelForNewChatWork":"OpenCode · DeepSeek Flash"');
     expect(body.bidiGenerateContentSetup.systemInstruction.parts[0].text).toContain("call get_task_status before speaking, wait for its result");
     expect(body.bidiGenerateContentSetup.tools[0].functionDeclarations[0].description).toContain("reminders, scheduled work");
-    expect(body.bidiGenerateContentSetup.systemInstruction.parts[0].text).toContain("stop a routine, use delegate.");
+    expect(body.bidiGenerateContentSetup.systemInstruction.parts[0].text).toContain("stop a routine, use delegate before any acknowledgement.");
     expect(JSON.stringify(session)).not.toContain("fixture-key");
   });
 
