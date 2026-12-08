@@ -20,16 +20,19 @@ declare module "../packages/phone-protocol/src/live-call-wire.ts" {
     /** Browser Gemini Live with correlated transcripts and work receipts. */
     native?: true;
     narrationCheckpoint?: LiveNarrationCheckpoint;
+    narrationLastId?: number;
   }
 }
 
 export interface LiveNarrationCheckpoint {
   id: number;
+  checkpointRevision?: number;
   request: string;
   topic: string;
   goal: "duration" | "content" | "until_stopped";
   target?: number;
   played: number;
+  acceptedSeconds?: number;
   language: string;
   style: string;
   revision: string;

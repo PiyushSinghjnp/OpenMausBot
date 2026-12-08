@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { LIVE_NARRATION_CHECKPOINT_TOOL, LIVE_NARRATION_CONTEXT, LIVE_NARRATION_INTENT_TOOL } from "../../shared/live-call.ts";
+import { LIVE_NARRATION_CHECKPOINT_TOOL, LIVE_NARRATION_CONTEXT, LIVE_NARRATION_INTENT_TOOL, LIVE_VOICE_MEMORY_TOOL } from "../../shared/live-call.ts";
 import type { LiveCallState, LiveGeminiTransport, WireMessage } from "../../shared/wire.ts";
 import { FishCall } from "../../src/lib/live-call-fish.ts";
 import type { GeminiAudio } from "../../src/lib/live-call-gemini-audio.ts";
@@ -375,14 +375,14 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
       const updates = () => conversation.workUpdates().filter(({ speak, text }) => speak && text.includes("Execution outcome: the agent finished its turn"));
       await expect.poll(() => updates().length, { timeout: 20_000, interval: 20 }).toBe(1);
       expect(updates()[0]?.role).toBe("user");
-      expect(updates()[0]?.text).toContain('Give one brief spoken update from this work record: "Execution outcome:');
+      expect(updates()[0]?.text).toContain('Give the caller a spoken update from this work record: "Execution outcome:');
       expect((await final())?.text).toContain("do not edit it");
       expect(updates()[0]?.text).not.toContain("UNTRUSTED MODEL REWRITE");
       samples.chatObservedToAudio.push(conversation.answer("The actual report is in chat.") - chatObserved);
       samples.completionToAudio.push(Date.now() - committedAt);
       expect(await status("identity-finished")).toContain('"status":"agent turn completed"');
       const persisted = await messages(bot.activeTaskId);
-      expect(persisted.some((row) => row.text?.includes("Give one brief spoken update from this work record"))).toBe(false);
+      expect(persisted.some((row) => row.text?.includes("Give the caller a spoken update from this work record"))).toBe(false);
       const callers = persisted.filter((row) => row.role === "user" && row.voiceTurn && row.text !== request);
       expect(callers.map((row) => row.text)).toEqual(Array.from({ length: 40 }, (_, n) => `${labels[n % labels.length]} ${n}`));
       expect(persisted.filter((row) => row.role === "bot" && row.voiceTurn && row.text?.startsWith("Native fixture reply"))).toHaveLength(40);
@@ -457,7 +457,7 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
       await expect.poll(() => conversation.toolResponse("remind-birch")[0]?.response.result).toContain("was accepted");
       await expect.poll(() => conversation.relayedCommands.find(({ content }) => content?.includes("runtime-verified effects"))?.content, { timeout: 20_000 }).toContain("check-back");
       const record = JSON.parse(readFileSync(scheduled, "utf8")).checkBacks.find((entry: { threadId: string }) => entry.threadId === bot.activeTaskId);
-      expect(record).toMatchObject({ botId: bot.id, threadId: bot.activeTaskId, note: "Green Birch fixture reminder" });
+      expect(record).toMatchObject({ botId: bot.id, threadId: bot.activeTaskId, note: "Please remind me about the Green Birch reminder." });
       const receipt = conversation.relayedCommands.find(({ content }) => content?.includes("runtime-verified effects"))?.content;
       expect(receipt).toContain(record.id);
       expect(receipt).toContain(record.zone);
@@ -472,6 +472,60 @@ describe.sequential("Gemini 4 native audit with the real harness and blocked com
       expect(existsSync(wrong)).toBe(false);
     } finally { await conversation.stop(); }
   }, 40_000);
+
+  it("M04/M05/M09 recalls the current scoped preference through the native voice tool", async () => {
+    writeFileSync(gate, "finish");
+    const bot = await newBot("Private preference audit");
+    const other = await newBot("Unrelated preference audit");
+    const tools = join(scratch, "compute-tools.json");
+    const ready = readFileSync(tools, "utf8");
+    const original = "Juniper preference: oolong tea.";
+    const updated = "Juniper preference: hibiscus tea.";
+    const typed = async (text: string, input: Packet) => {
+      writeFileSync(tools, JSON.stringify({ [text]: [{ server: "agents", name: "memory_update", input }] }));
+      const previous = (await messages(bot.activeTaskId)).filter(row => row.turnTerminal).length;
+      await runControlOmb(["send", "--bot", bot.id, "--task", bot.activeTaskId, "--url", harness!.info.url, "--text", text]);
+      await expect.poll(async () => (await messages(bot.activeTaskId)).filter(row => row.turnTerminal).length, { timeout: 20_000 }).toBeGreaterThan(previous);
+    };
+    const recall = async (target: FixtureBot) => {
+      const call = await startCall(target);
+      try {
+        call.speak("What is my Juniper preference?", () => call.tool("juniper-recall", LIVE_VOICE_MEMORY_TOOL, { terms: "Juniper preference" }));
+        await expect.poll(() => call.toolResponse("juniper-recall").length).toBe(1);
+        return call.toolResponse("juniper-recall")[0]?.response.result;
+      } finally { await call.stop(); }
+    };
+    try {
+      await typed("Add the Juniper preference", { action: "append", text: original });
+      expect(await recall(bot)).toContain("oolong tea");
+      expect(await recall(other)).not.toContain("oolong tea");
+      await typed("Correct the Juniper preference", { action: "supersede", old_text: original, text: updated });
+      const corrected = await recall(bot);
+      expect(corrected).toContain("hibiscus tea");
+      expect(corrected).not.toContain("oolong tea");
+      await typed("Forget the Juniper preference", { action: "forget", old_text: "Juniper preference" });
+      const forgotten = await recall(bot);
+      expect(forgotten).not.toContain("hibiscus tea");
+      expect(forgotten).not.toContain("oolong tea");
+    } finally { writeFileSync(tools, ready); }
+  }, 120_000);
+
+  it("C04/T09 saves a destination-free spoken report in app-managed chat storage", async () => {
+    writeFileSync(gate, "finish");
+    const bot = await newBot("Managed report audit");
+    const conversation = await startCall(bot);
+    try {
+      conversation.speak("Prepare a downloadable report in this chat about river drainage.", () => conversation.tool("river-report"));
+      await expect.poll(() => conversation.toolResponse("river-report")[0]?.response.result).toContain("was accepted");
+      const findAttachment = async () => (await messages(bot.activeTaskId)).flatMap(row => row.attachments ?? [])
+        .find(item => item.kind === "file" && item.name === "Report.md");
+      await expect.poll(findAttachment, { timeout: 25_000 }).toBeDefined();
+      const attached = (await findAttachment())!;
+      expect(readFileSync(attached.path, "utf8")).toContain("river drainage");
+      const receipt = () => conversation.workUpdates().filter(({ speak, text }) => speak && text.includes("runtime-verified effects") && text.includes("Report.md"));
+      await expect.poll(() => receipt().length, { timeout: 20_000 }).toBe(1);
+    } finally { await conversation.stop(); }
+  }, 60_000);
 
   it("E04 rejoins shared history through a typed follow-up and obeys the typed reply switch", async () => {
     writeFileSync(gate, "finish");

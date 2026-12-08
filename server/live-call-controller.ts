@@ -215,8 +215,8 @@ export class LiveCallController {
     const state = { ...call.state };
     if ("fish" in session) return { call: state, fish: session.fish };
     if ("gemini" in session) {
-      const checkpoint = call.native ? this.deps.narrationCheckpoints?.read(this.native.narrationScope(call)) : undefined;
-      return { call: state, gemini: { ...session.gemini, ...(checkpoint ? { narrationCheckpoint: checkpoint } : {}) } };
+      const narration = call.native ? this.deps.narrationCheckpoints?.load(this.native.narrationScope(call)) : undefined;
+      return { call: state, gemini: { ...session.gemini, ...narration } };
     }
     if ("elevenlabs" in session) return { call: state, elevenlabs: session.elevenlabs };
     return { call: state, sdp: session.sdp };

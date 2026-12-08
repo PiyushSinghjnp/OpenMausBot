@@ -46,6 +46,7 @@ export class LiveNarration {
     style: string;
     revision: string;
     played: number;
+    acceptedSeconds: number;
     phase: Phase;
     continuity: string;
     lastPassage: string;
@@ -54,14 +55,18 @@ export class LiveNarration {
     exhausted: boolean;
   } | null = null;
   private nextId = 0;
+  private checkpointRevision = 0;
   private recent: string[] = [];
   private endings: string[] = [];
   private passage: { start: number; closing: boolean; checkpoint?: Checkpoint } | null = null;
 
-  restore(checkpoint: LiveNarrationCheckpoint): void {
-    if (this.state || checkpoint.phase !== "paused") return;
-    this.state = { ...checkpoint, noProgress: 0, exhausted: false };
-    this.nextId = checkpoint.id;
+  restore(checkpoint?: LiveNarrationCheckpoint, lastId = 0): void {
+    if (this.state) return;
+    this.nextId = Math.max(lastId, checkpoint?.id ?? 0);
+    if (checkpoint?.phase !== "paused") return;
+    const { checkpointRevision, ...state } = checkpoint;
+    this.checkpointRevision = checkpointRevision ?? 0;
+    this.state = { ...state, acceptedSeconds: state.acceptedSeconds ?? state.played, noProgress: 0, exhausted: false };
     const last = passageKey(checkpoint.lastPassage);
     if (last) this.recent = [last];
   }
@@ -70,7 +75,8 @@ export class LiveNarration {
     if (!this.state) return null;
     const { noProgress: _noProgress, exhausted: _exhausted, phase, ...state } = this.state;
     const elapsed = played !== undefined && this.passage ? Math.max(0, played - this.passage.start) : 0;
-    return { ...state, played: state.played + elapsed,
+    return { ...state, checkpointRevision: ++this.checkpointRevision, played: state.played + elapsed,
+      acceptedSeconds: state.acceptedSeconds + (heardTail && !this.isRepeated(heardTail) ? elapsed : 0),
       ...(heardTail && elapsed >= MIN_PASSAGE_SECONDS ? { lastPassage: heardTail, lastPassageSeconds: elapsed } : {}),
       phase: phase === "cancelled" || phase === "completed" ? phase : "paused" };
   }
@@ -80,6 +86,10 @@ export class LiveNarration {
   get stalled(): boolean { return this.state?.phase === "stalled"; }
   get hasNarration(): boolean { return this.state !== null; }
   get acceptsTypedRevisions(): boolean { return this.state !== null && this.state.phase !== "cancelled"; }
+
+  continueAfterAcknowledgment(): void {
+    if (this.state?.phase === "held") this.state.phase = "active";
+  }
 
   apply(args: Record<string, unknown>, request: string, played: number): string {
     const action = args.action;
@@ -94,28 +104,33 @@ export class LiveNarration {
       this.state = {
         id: ++this.nextId, request: bounded(request, 4_000), topic, goal: validGoal, target,
         language: bounded(args.language, 120), style: bounded(args.style, 400), revision: "",
-        played: 0, phase: "active", continuity: "", lastPassage: "", lastPassageSeconds: 0, noProgress: 0, exhausted: false,
+        played: 0, acceptedSeconds: 0, phase: "active", continuity: "", lastPassage: "", lastPassageSeconds: 0, noProgress: 0, exhausted: false,
       };
       this.recent = [];
       this.endings = [];
     } else {
       if (!state || state.phase === "cancelled") return "There is no narration to change.";
       if (action === "stop" || action === "pause") {
+        if (state.phase === "completed") return "That narration is already complete.";
         this.passage = null;
         state.phase = action === "stop" ? "cancelled" : "paused";
         return action === "stop" ? "Narration stopped." : "Narration paused.";
       }
       if (action !== "revise" && action !== "resume") return "No narration change was applied.";
-      const extendedTarget = additional === undefined ? undefined : Math.max(state.played, state.target ?? 0) + additional;
+      const extendedTarget = additional === undefined ? undefined : Math.max(state.acceptedSeconds, state.target ?? 0) + additional;
       let relativeTarget: number | undefined;
       if (state.target !== undefined && state.goal === "duration") {
-        const remaining = Math.max(0, state.target - state.played);
-        if (args.durationAdjustment === "shorten") relativeTarget = state.played + remaining / 2;
-        if (args.durationAdjustment === "extend") relativeTarget = state.played + remaining + Math.max(remaining, state.lastPassageSeconds);
+        const remaining = Math.max(0, state.target - state.acceptedSeconds);
+        if (args.durationAdjustment === "shorten") relativeTarget = state.acceptedSeconds + remaining / 2;
+        if (args.durationAdjustment === "extend") relativeTarget = state.acceptedSeconds + remaining + Math.max(remaining, state.lastPassageSeconds);
       }
       const nextTarget = target ?? extendedTarget ?? relativeTarget ?? state.target;
       const nextGoal = validGoal ?? (target || additional ? "duration" : state.goal);
       if (nextGoal === "duration" && !seconds(nextTarget)) return "No duration change was applied. Clarify the requested duration.";
+      if (state.phase === "completed") {
+        if (nextGoal === state.goal && (nextTarget ?? 0) <= state.acceptedSeconds) return "That narration is complete. Ask to extend it or start another.";
+        state.id = ++this.nextId;
+      }
       state.target = nextTarget;
       state.goal = nextGoal;
       state.language = bounded(args.language, 120) || state.language;
@@ -132,7 +147,7 @@ export class LiveNarration {
   beginPassage(played: number): void {
     const state = this.state;
     if (state?.phase === "active") {
-      this.passage = { start: played, closing: state.goal === "duration" && state.played >= (state.target ?? 0) - MIN_PASSAGE_SECONDS };
+      this.passage = { start: played, closing: state.goal === "duration" && state.acceptedSeconds >= (state.target ?? 0) - MIN_PASSAGE_SECONDS };
     }
   }
 
@@ -160,14 +175,13 @@ export class LiveNarration {
     const elapsed = played - passage.start;
     const progress = passage.checkpoint?.progress;
     const target = state.target ?? 0;
-    const nearTarget = state.played + Math.max(0, elapsed) >= target - closingTolerance(target);
+    state.played += Math.max(0, elapsed);
+    const nearTarget = state.acceptedSeconds + (repeated ? 0 : Math.max(0, elapsed)) >= target - closingTolerance(target);
     if (state.goal === "content" && progress === "exhausted" && state.exhausted && !repeated) {
-      state.played += Math.max(0, elapsed);
       state.phase = "completed";
       return elapsed >= MIN_PASSAGE_SECONDS;
     }
     if (state.goal === "duration" && !nearTarget && progress === "exhausted" && state.exhausted) {
-      if (!repeated) state.played += Math.max(0, elapsed);
       state.phase = "stalled";
       return !repeated && elapsed >= MIN_PASSAGE_SECONDS;
     }
@@ -175,7 +189,7 @@ export class LiveNarration {
       this.noteNoProgress();
       return false;
     }
-    state.played += elapsed;
+    state.acceptedSeconds += elapsed;
     state.lastPassageSeconds = elapsed;
     state.noProgress = 0;
     if (text.trim()) {
@@ -197,15 +211,17 @@ export class LiveNarration {
 
   interrupt(played: number, heardTail: string, awaitingCaller: boolean): number {
     const passage = this.passage;
+    const repeated = this.isRepeated(heardTail);
     this.passage = null;
     if (!this.state || !this.active) return 0;
     const elapsed = passage ? Math.max(0, played - passage.start) : 0;
     this.state.played += elapsed;
-    if (elapsed >= MIN_PASSAGE_SECONDS) {
+    if (elapsed >= MIN_PASSAGE_SECONDS && !repeated) {
+      this.state.acceptedSeconds += elapsed;
       this.state.noProgress = 0;
       this.state.lastPassageSeconds = elapsed;
     }
-    if (heardTail.trim()) this.state.lastPassage = heardTail.trim().slice(-1_800);
+    if (heardTail.trim() && !repeated) this.state.lastPassage = heardTail.trim().slice(-1_800);
     if (awaitingCaller) this.state.phase = "held";
     return elapsed;
   }
@@ -216,7 +232,7 @@ export class LiveNarration {
 
   instructions(): string {
     const state = this.state!;
-    const remaining = state.goal === "duration" ? Math.max(0, (state.target ?? 0) - state.played) : undefined;
+    const remaining = state.goal === "duration" ? Math.max(0, (state.target ?? 0) - state.acceptedSeconds) : undefined;
     const guidance = state.goal === "until_stopped" ? "Keep developing the requested subject until the caller stops it."
       : remaining === undefined ? "Advance toward complete coverage of the requested material."
         : remaining <= closingTolerance(state.target ?? 0) ? "Bring the requested material to a natural close when its objectives are covered."

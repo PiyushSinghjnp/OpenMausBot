@@ -44,4 +44,18 @@ it("flags near-verbatim repeated endings without suppressing distinct scenes usi
   narration.beginPassage(20);
   expect(narration.isRepeated(passage.replace("old bridge", "stone bridge").replace("folded", "tucked"))).toBe(true);
   expect(narration.isRepeated("Mira found an old boat hidden beneath the bridge. She opened the letter and discovered a route out of the harbour that avoided the storm.")).toBe(false);
+  narration.finishPassage(40, passage, true);
+  expect(narration.snapshot()).toMatchObject({ played: 40, acceptedSeconds: 20 });
+  expect(narration.instructions()).toContain('"remainingSeconds":580');
+});
+
+it("allocates a new narration ID after a terminal checkpoint survives restart", () => {
+  const narration = new LiveNarration();
+  narration.restore(undefined, 41);
+  expect(narration.apply({ action: "resume" }, "Resume", 0)).toContain("no narration");
+  narration.apply({ action: "start", topic: "modern sculpture", goal: "content" }, "Explain the key techniques", 0);
+  const initial = narration.snapshot();
+  expect(initial).toMatchObject({ id: 42, checkpointRevision: 1 });
+  narration.apply({ action: "stop" }, "Stop completely", 0);
+  expect(narration.snapshot()).toMatchObject({ id: 42, checkpointRevision: 2, phase: "cancelled" });
 });

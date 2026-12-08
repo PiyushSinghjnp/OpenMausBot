@@ -110,14 +110,24 @@ describe("spoken file authorization", () => {
 
 it("loads only a paused, owner-scoped checkpoint and keeps cancellation through restart", () => {
   const store = createLiveNarrationCheckpoints(fixture);
-  const checkpoint = narrationCheckpointSchema.parse({ id: 1, request: "Explain the story for 73 seconds", topic: "story",
+  const checkpoint = narrationCheckpointSchema.parse({ id: 1, checkpointRevision: 1, request: "Explain the story for 73 seconds", topic: "story",
     goal: "duration", target: 73, played: 40, language: "Hindi", style: "slow", revision: "", continuity: "Scene one",
     lastPassage: "last heard only", lastPassageSeconds: 20, phase: "paused" });
   store.write(scope, checkpoint);
   const restarted = createLiveNarrationCheckpoints(fixture);
-  expect(restarted.read(scope)).toEqual(checkpoint);
-  expect(restarted.read({ ...scope, threadId: "other-thread" })).toBeUndefined();
-  expect(restarted.read({ ...scope, user: "another-device-owner" })).toBeUndefined();
-  restarted.write(scope, { ...checkpoint, phase: "cancelled" });
-  expect(createLiveNarrationCheckpoints(fixture).read(scope)).toBeUndefined();
+  expect(restarted.load(scope)).toEqual({ narrationCheckpoint: checkpoint, narrationLastId: 1 });
+  expect(restarted.load({ ...scope, threadId: "other-thread" })).toEqual({});
+  expect(restarted.load({ ...scope, user: "another-device-owner" })).toEqual({});
+  const newer = { ...checkpoint, checkpointRevision: 2, played: 45 };
+  restarted.write(scope, newer);
+  restarted.write(scope, checkpoint);
+  expect(restarted.load(scope).narrationCheckpoint).toEqual(newer);
+  restarted.write(scope, { ...checkpoint, checkpointRevision: 3, phase: "cancelled" });
+  const afterCancellation = createLiveNarrationCheckpoints(fixture);
+  afterCancellation.write(scope, { ...checkpoint, checkpointRevision: 4 });
+  expect(afterCancellation.load(scope)).toEqual({ narrationLastId: 1 });
+  const next = { ...checkpoint, id: 2 };
+  afterCancellation.write(scope, next);
+  afterCancellation.write(scope, { ...checkpoint, checkpointRevision: 5 });
+  expect(afterCancellation.load(scope)).toEqual({ narrationCheckpoint: next, narrationLastId: 2 });
 });

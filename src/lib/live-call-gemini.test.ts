@@ -270,6 +270,28 @@ describe("continuous Gemini narration over the native session", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("continues after a listening acknowledgment and keeps only the rendered prefix of cut narration", async () => {
+    const t = harness({ native: true });
+    const session = await t.connect();
+    const socket = t.socket();
+    try {
+      t.audio().passageSeconds = 5;
+      await speak(socket, "Explain for five minutes", "start", { ...startArgs, goal: "duration", targetSeconds: 300 });
+      socket.receive({ serverContent: { ...audio, outputTranscription: { text: "The first sentence has played." } } });
+      t.audio().finish();
+      socket.receive({ serverContent: { ...audio, outputTranscription: { text: " This second sentence is queued." } } });
+      socket.receive({ voiceActivity: { type: "ACTIVITY_START" }, serverContent: { interrupted: true } });
+      socket.receive({ serverContent: { turnComplete: true } });
+      tool(socket, "unexpected-delegate", FISH_DELEGATE_TOOL, {});
+      socket.receive({ voiceActivity: { type: "ACTIVITY_END" }, serverContent: { inputTranscription: { text: "Achha." } } });
+      await advance(550);
+      expect(t.delegate).not.toHaveBeenCalled();
+      expect(prompts(socket)).toHaveLength(1);
+      expect(payload(prompts(socket)[0]!)).toMatchObject({ remainingSeconds: 295, lastHeardPassage: "The first sentence has played." });
+      expect(t.callbacks.onAgentResponseFinal.mock.calls.flat().map(({ text }) => text)).toEqual(["The first sentence has played."]);
+    } finally { await session.end(); }
+  });
+
   it("N05 renews several credentials, falls back when a handle is rejected, and sends one restored context per socket", async () => {
     const credential = (index: number) => ({ ...SESSION, token: `auth_tokens/fresh${index}`, resume_expires_at: new Date(Date.now() + 12_000).toISOString() });
     let issued = 0;
@@ -539,9 +561,9 @@ describe("native Gemini 4 speech", () => {
     const session = await t.connect();
     try {
       const receive = (text: string, id: string) => {
-        t.socket().receive({ voiceActivity: { type: "ACTIVITY_START" }, serverContent: { inputTranscription: { text } } });
+        t.socket().receive({ voiceActivity: { type: "ACTIVITY_START" } });
         t.socket().receive({ toolCall: { functionCalls: [{ id, name: FISH_DELEGATE_TOOL }] } });
-        t.socket().receive({ voiceActivity: { type: "ACTIVITY_END" } });
+        t.socket().receive({ voiceActivity: { type: "ACTIVITY_END" }, serverContent: { inputTranscription: { text } } });
       };
       receive("Research the schedule and", "first");
       await vi.advanceTimersByTimeAsync(600);
@@ -578,7 +600,7 @@ describe("native Gemini 4 speech", () => {
       expect(t.callbacks.onUserTranscript).toHaveBeenLastCalledWith({ final: true, text: "Use only the approved file.", segmentId: "s0" });
       expect(t.socket().sent).toContainEqual({ toolResponse: { functionResponses: [{ id: "work-1", name: FISH_DELEGATE_TOOL, scheduling: "WHEN_IDLE", response: { result: "On it." } }] } });
       expect(t.socket().sent).toContainEqual({ clientContent: { turns: [{ role: "user", parts: [{
-        text: `${LIVE_VOICE_CONTEXT_PREFIX} Give one brief spoken update from this work record: "A previous task finished."`,
+        text: `${LIVE_VOICE_CONTEXT_PREFIX} Give the caller a spoken update from this work record: "A previous task finished."`,
       }] }], turnComplete: true } });
     } finally {
       await session.end();

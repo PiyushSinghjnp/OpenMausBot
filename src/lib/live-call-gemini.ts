@@ -10,6 +10,7 @@ import { browserDeps, decodeBase64, detachSocket, goAwayDelay, microphoneInput, 
 
 export { EARS_QUIET_MS, GEMINI_ACTIVITY_STUCK_MS, decodeBase64, encodeBase64, type GeminiSessionDeps, type GeminiSocket } from "./live-call-gemini-protocol";
 import { LiveNarration } from "./live-call-narration";
+import { PlaybackTranscript, isListeningAcknowledgment, splitPlayedTranscript } from "./live-call-playback-transcript";
 import { FISH_UPDATE_PREFIX, type FishAgentSession, type FishSessionOptions, type FishSessionStarter } from "./live-call-fish";
 
 const INCOMPLETE_SPEECH = /(?:[,\-–—…]|\b(?:and|or|because|if|but|um+|uh+|matlab|lekin|aur)|(?:और|लेकिन|क्योंकि|मतलब))\s*$/iu;
@@ -85,13 +86,12 @@ class GeminiLiveSession implements FishAgentSession {
   private narrationIntent: ToolCall | null = null;
   private narrationRequest: { text: string; at: number } | null = null;
   private narrationDone: { text: string; repeated: boolean } | null = null;
-  private narrationMarks: { at: number; tail: string }[] = [];
-  private narrationHeardTail = "";
-  private narrationSavedAt = 0;
+  private readonly narrationTranscript = new PlaybackTranscript();
   private nativeGoAway: ReturnType<typeof setTimeout> | null = null;
   private nativeTurnOpen = false;
   private nativeRepeated = false;
   private nativeCallerActive = false;
+  private nativeBackchannelCandidate = false;
   private nativeRestoringNarration = false;
   private narrationWatchPosition = 0;
   private abortStart: (() => void) | null = null;
@@ -100,7 +100,7 @@ class GeminiLiveSession implements FishAgentSession {
     this.options = options;
     this.deps = deps;
     this.sessionToken = options.sessionToken;
-    if (options.native && options.narrationCheckpoint) this.narration.restore(options.narrationCheckpoint);
+    if (options.native) this.narration.restore(options.narrationCheckpoint, options.narrationLastId);
   }
 
   /** Resolves once Gemini has taken the setup and the microphone is open. */
@@ -148,12 +148,12 @@ class GeminiLiveSession implements FishAgentSession {
   }
 
   sendWorkUpdate(text: string, speak: boolean): void {
-    this.heardThisTurn = false;
+    if (!this.options.native) this.heardThisTurn = false;
     const workPrefix = `${LIVE_VOICE_CONTEXT_PREFIX} `;
     const typedPrefix = `${workPrefix}${LIVE_TYPED_CONTEXT} `;
     const typedRequest = !speak && this.narration.acceptsTypedRevisions && text.startsWith(typedPrefix) ? text.slice(typedPrefix.length) : undefined;
     const workRecord = text.startsWith(workPrefix) ? text.slice(workPrefix.length) : text;
-    const audibleUpdate = this.options.native && speak ? `${workPrefix}Give one brief spoken update from this work record: ${JSON.stringify(workRecord)}` : undefined;
+    const audibleUpdate = this.options.native && speak ? `${workPrefix}Give the caller a spoken update from this work record: ${JSON.stringify(workRecord)}` : undefined;
     this.post({
       clientContent: { turns: [{ role: audibleUpdate ? "user" : "model", parts: [{ text: audibleUpdate ?? (typedRequest ? `${LIVE_TYPED_CONTEXT} ${JSON.stringify(typedRequest)}` : text) }] }], turnComplete: speak || Boolean(typedRequest) },
       ...(typedRequest ? { typedRequest } : {}),
@@ -208,8 +208,7 @@ class GeminiLiveSession implements FishAgentSession {
     this.narrationIntent = null;
     this.narrationRequest = null;
     this.narrationDone = null;
-    this.narrationMarks = [];
-    this.narrationHeardTail = "";
+    this.narrationTranscript.clear();
     this.heard = this.said = "";
     this.outbox = [];
   }
@@ -402,7 +401,7 @@ class GeminiLiveSession implements FishAgentSession {
       }
     } else if (activity === "ACTIVITY_END") {
       this.clearActivityNotice();
-      if (this.options.native) this.holdNativeCallerSpeech(INCOMPLETE_SPEECH.test(this.heard) ? 850 : HEARD_QUIET_MS);
+      if (this.options.native) this.holdNativeCallerSpeech(INCOMPLETE_SPEECH.test(this.heard + (content?.inputTranscription?.text ?? content?.interimInputTranscription?.text ?? "")) ? 850 : HEARD_QUIET_MS);
     } else if (this.options.native && (content?.interrupted || content?.interimInputTranscription?.text || content?.inputTranscription?.text)) {
       if (!this.nativeCallerActive && !this.muted) this.beginNativeCaller(false);
       this.holdNativeCallerSpeech(HEARD_WAIT_MS);
@@ -468,7 +467,7 @@ class GeminiLiveSession implements FishAgentSession {
       if (this.options.native && content.turnComplete && !content.interrupted && !this.nativeInterrupted) {
         const repeated = this.nativeRepeated || this.narration.isRepeated(this.said);
         if (this.narration.generating && !this.narrationDone) this.narrationDone = { text: this.said, repeated };
-        if (this.nativeTurnPlayedAudio && this.said.trim() && !repeated) this.stageNativeSpeech(this.said);
+        if (this.nativeTurnPlayedAudio && this.said.trim()) this.nativeCompletedSpeech.push(...this.transcriptSegments(this.said));
       }
       if (content.interrupted || content.turnComplete) this.said = "";
       if (content.interrupted) {
@@ -555,8 +554,7 @@ class GeminiLiveSession implements FishAgentSession {
     if (this.narrationDone) {
       const { text, repeated } = this.narrationDone;
       this.narrationDone = null;
-      this.narrationMarks = [];
-      this.narrationHeardTail = "";
+      this.narrationTranscript.clear();
       this.clearNarrationTimers();
       if (this.narration.finishPassage(playback(this.audio).speech, text, repeated)) this.resetNativeRecovery();
       this.rememberNarration();
@@ -570,16 +568,8 @@ class GeminiLiveSession implements FishAgentSession {
     this.scheduleNarration();
   }
 
-  private stageNativeSpeech(text: string): void {
-    let rest = text.trim();
-    while (rest) {
-      const window = rest.slice(0, MAX_NATIVE_TRANSCRIPT);
-      const boundary = rest.length > window.length ? window.lastIndexOf(" ") : -1;
-      let end = boundary > MAX_NATIVE_TRANSCRIPT / 2 ? boundary : window.length;
-      if (/[\uD800-\uDBFF]/.test(rest.charAt(end - 1))) end -= 1;
-      this.nativeCompletedSpeech.push({ segmentId: `a${this.nativeOutput++}`, text: rest.slice(0, end) });
-      rest = rest.slice(end).trimStart();
-    }
+  private transcriptSegments(text: string): SpokenResponse[] {
+    return splitPlayedTranscript(text, MAX_NATIVE_TRANSCRIPT).map((part) => ({ segmentId: `a${this.nativeOutput++}`, text: part }));
   }
 
   private onToolCalls(calls: ToolCall[]): void {
@@ -740,9 +730,10 @@ class GeminiLiveSession implements FishAgentSession {
       if ("toolResponse" in message) this.send({ toolResponse: message.toolResponse });
       else {
         if (this.options.native && message.clientContent.turnComplete) {
+          this.heardThisTurn = false;
           this.nativeRestoringNarration = false;
           this.nativeTurnOpen = true;
-          if (message.typedRequest) this.narrationRequest = { text: message.typedRequest, at: Date.now() };
+          this.narrationRequest = message.typedRequest ? { text: message.typedRequest, at: Date.now() } : null;
           this.nativeUpdateTurn = setTimeout(() => {
             this.nativeUpdateTurn = null;
             this.nativeTurnOpen = false;
@@ -767,6 +758,14 @@ class GeminiLiveSession implements FishAgentSession {
     if (this.nativeCallerQuiet) clearTimeout(this.nativeCallerQuiet);
     this.nativeCallerQuiet = null;
     this.nativeCallerActive = false;
+    const backchannel = this.nativeBackchannelCandidate && isListeningAcknowledgment(this.heard);
+    this.nativeBackchannelCandidate = false;
+    if (backchannel) {
+      this.finishHeard();
+      this.narrationRequest = null;
+      this.heardThisTurn = false;
+      this.narration.continueAfterAcknowledgment();
+    }
     if (this.heldCalls.length) this.releaseCalls();
     else this.finishHeard();
     if (this.narrationIntent) this.replyToNarrationIntent(true);
@@ -833,6 +832,7 @@ class GeminiLiveSession implements FishAgentSession {
     this.nativeCallerActive = true;
     this.narrationRequest = null;
     if (!this.heard) this.heardThisTurn = false;
+    this.nativeBackchannelCandidate ||= this.speaking || this.narration.active;
     const droppingNarration = this.narration.generating;
     this.interruptNarration(true);
     if (this.speaking || (droppingNarration && this.nativeTurnOpen)) {
@@ -891,11 +891,12 @@ class GeminiLiveSession implements FishAgentSession {
 
   private interruptNarration(awaitingCaller: boolean): number {
     const position = playback(this.audio);
-    const heard = this.narrationMarks.findLast(({ at }) => at + 0.25 <= position.played)?.tail ?? this.narrationHeardTail;
+    const heard = this.narrationTranscript.take(position);
     const heardSeconds = this.narration.interrupt(position.speech, heard, awaitingCaller);
-    if (heardSeconds > 0) this.rememberNarration();
-    this.narrationMarks = [];
-    this.narrationHeardTail = "";
+    if (heardSeconds > 0) {
+      if (heard) this.nativePlayedSpeech.push(...this.transcriptSegments(heard));
+      this.rememberNarration();
+    }
     this.narrationDone = null;
     this.clearNarrationTimers();
     return heardSeconds;
@@ -907,19 +908,10 @@ class GeminiLiveSession implements FishAgentSession {
   }
 
   private markNarrationTranscript(): void {
-    const { played, queued, speech } = playback(this.audio);
-    while (this.narrationMarks[0] && this.narrationMarks[0].at + 0.25 <= played) {
-      this.narrationHeardTail = this.narrationMarks.shift()!.tail;
-    }
-    if (this.narrationHeardTail && played - this.narrationSavedAt >= 15) {
-      const checkpoint = this.narration.snapshot(speech, this.narrationHeardTail);
-      if (checkpoint) this.options.callbacks.onNarrationCheckpoint?.(checkpoint);
-      this.narrationSavedAt = played;
-    }
-    const last = this.narrationMarks.at(-1);
-    if ((!last || queued - last.at >= 0.4) && this.narrationMarks.length < 160) {
-      this.narrationMarks.push({ at: queued, tail: this.said.slice(-1_800) });
-    }
+    const position = playback(this.audio);
+    const heard = this.narrationTranscript.observe(position, this.said);
+    const checkpoint = heard && this.narration.snapshot(position.speech, heard.slice(-1_800));
+    if (checkpoint) this.options.callbacks.onNarrationCheckpoint?.(checkpoint);
   }
 
   private scheduleNarration(): void {

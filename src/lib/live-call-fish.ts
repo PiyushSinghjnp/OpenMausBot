@@ -36,6 +36,7 @@ export interface FishSessionOptions<S extends RelaySession = LiveFishSessionToke
   earsOnly?: boolean;
   native?: boolean;
   narrationCheckpoint?: LiveNarrationCheckpoint;
+  narrationLastId?: number;
   signal?: AbortSignal;
   renew?: () => Promise<S>;
   clientTools: Record<string, (params: Record<string, unknown>, context: { callId: string }) => Promise<unknown>>;
@@ -99,7 +100,7 @@ export interface FishCallHooks {
 type RelayAnswer = { commands: LiveFishRelayCommand[]; closed: boolean; first?: number };
 
 export class FishCall<S extends RelaySession = LiveFishSessionToken> {
-  private readonly transport: { session: S; relayToken: string; verbatim?: true; native?: true; narrationCheckpoint?: LiveNarrationCheckpoint };
+  private readonly transport: { session: S; relayToken: string; verbatim?: true; native?: true; narrationLastId?: number; narrationCheckpoint?: LiveNarrationCheckpoint };
   private readonly hooks: FishCallHooks;
   private readonly starter: FishSessionStarter<S>;
   private readonly lifetime = new AbortController();
@@ -121,7 +122,7 @@ export class FishCall<S extends RelaySession = LiveFishSessionToken> {
   private held: string[] = [];
   private holdTimer: ReturnType<typeof setTimeout> | null = null;
 
-  constructor(transport: { session: S; relayToken: string; verbatim?: true; native?: true; narrationCheckpoint?: LiveNarrationCheckpoint }, hooks: FishCallHooks, starter: FishSessionStarter<S>) {
+  constructor(transport: FishCall<S>["transport"], hooks: FishCallHooks, starter: FishSessionStarter<S>) {
     this.transport = transport;
     this.hooks = hooks;
     this.starter = starter;
@@ -140,7 +141,8 @@ export class FishCall<S extends RelaySession = LiveFishSessionToken> {
     const session = await this.starter({
       sessionToken: this.transport.session,
       ...(this.transport.verbatim ? { earsOnly: true } : {}),
-      ...(this.transport.native ? { native: true, signal: this.lifetime.signal, renew: () => this.renew(), narrationCheckpoint: this.transport.narrationCheckpoint } : {}),
+      ...(this.transport.native ? { native: true, signal: this.lifetime.signal, renew: () => this.renew(),
+        narrationCheckpoint: this.transport.narrationCheckpoint, narrationLastId: this.transport.narrationLastId } : {}),
       clientTools: {
         [FISH_DELEGATE_TOOL]: (_params, context) => this.delegate(context.callId),
         ...(this.transport.native ? {
