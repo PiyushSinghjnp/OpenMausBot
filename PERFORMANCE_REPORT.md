@@ -1,5 +1,21 @@
 # Gemini 4 Live performance report
 
+## Corrective-upgrade Windows fixture
+
+The isolated harness used mock Gemini packets and simulated PCM. The compute gate stayed closed through all 20 blocked-cohort turns. Timings are milliseconds and use nearest-rank P95. The earlier fixture used the same measurement definitions. Host contention and the small completion samples limit comparisons.
+
+| Measurement | Earlier incremental median / P95 | Corrective run median / P95 | N |
+| --- | ---: | ---: | ---: |
+| Idle PCM dispatch | 0.12 / 0.25 | 0.044 / 0.057 | 20 |
+| PCM dispatch with compute held | 0.12 / 0.19 | 0.048 / 0.063 | 20 |
+| Interruption to simulated silence | 0.03 / 0.36 | 0.009 / 0.147 | 13 |
+| Call setup | 28.17 / 88.81 | 10.880 / 38.717 | 15 |
+| Delegation receipt | 484.73 / 619.10 | 434.176 / 439.310 | 5 |
+| Completion to chat observation | 183 / 211 | 42 / 57 | 2 |
+| Completion to simulated speech | 230 / 230 | 32 / 32 | 1 |
+
+The fixture driver used 266 ms of CPU in 18.02 seconds. Its RSS went from 145.20 to 146.86 MiB and its heap used went from 78.04 to 81.05 MiB. These samples exclude the harness and fake-engine processes. The continuation quiet window is 120 ms. No fresh measurements of real acoustic delay, provider inference or extended narrative quality were taken. [Measurement fixture](scripts/testing/live-gemini.audit.e2e.test.ts)
+
 ## Incremental fixture measurements
 
 The deterministic PCM fixture injected 20 ordinary turns and 20 while compute work was blocked. Values are elapsed milliseconds and P95 uses nearest rank. This is the local adapter and harness, with no physical audio or provider inference latency. Baseline values come from the prior parity fixture and are rounded there. The two runs were not tightly controlled across host load.

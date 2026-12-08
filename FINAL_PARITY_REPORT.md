@@ -1,5 +1,7 @@
 # Final Dots parity report
 
+The corrective branch adds fixture-verified useful compute updates, persistent worker numbers, receipt-backed dependencies, managed Markdown and narration checkpoint fencing. It adds one-shot reminder intent verification and separates current memory from historical recall. Provider-private workers, physical speech quality, broad connector verification and ongoing cloud execution remain partial or unverified. The historical live audit cases retain their original evidence and statuses. [Corrective upgrade](NEXT_IMPLEMENTATION_REPORT.md) · [Latest test evidence](TEST_RESULTS.md)
+
 ## Incremental upgrade qualification
 
 The isolated Windows desktop successfully executed a spoken two-worker plan with Gemini 4 Live and the selected Codex engine. The application ledger recorded the prerequisite, enforced the ordering and returned both results to the original chat. An OpenCode attempt reached its selected DeepSeek model and stopped on a provider authentication error. [Current tests](TEST_RESULTS.md)

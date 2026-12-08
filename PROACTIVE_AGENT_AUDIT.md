@@ -1,5 +1,7 @@
 # Proactive agent audit
 
+The corrective branch checks one-shot timing against the actual spoken request and saves the caller's purpose in the scheduler record. Cancellation resolves the requested target against pending records for that conversation and asks for clarification on ambiguity. A scoped receipt fences recreation after the check-back closes. Existing routines and conditional waits keep their individual approval and recovery policies. Scheduled actions through arbitrary connected services still require provider-specific verification. [Scheduler tests](server/routes/check-backs.test.ts)
+
 The development branch emits a check-back receipt only after the pending record is read back. The receipt carries the scheduler's ID, due time and timezone. An identical retry for a pending voice check-back reuses the record. Cancel checks the result, and a voice request to cancel all must explicitly authorize that scope. Existing schedule, app-event and webhook tool routes publish bounded receipts after supported read-back. The existing host and scheduler still determine when and where work runs. [Incremental verification](NEXT_IMPLEMENTATION_REPORT.md)
 
 Evidence paths outside this repository identify artifacts kept in the local audit workspace. The reports record the results and procedures.

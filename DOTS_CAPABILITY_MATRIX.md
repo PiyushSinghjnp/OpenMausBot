@@ -1,5 +1,22 @@
 # Dots capability matrix
 
+## Corrective-upgrade evidence
+
+| Cases | Status | Verified path and outstanding conditions |
+| --- | --- | --- |
+| E05, A12 | PASS with fixtures | Native relay provides the actual agent answer, trusted failure and separately verified effects. Real Gemini spoken delivery after this upgrade is unverified. |
+| C04, C10, T09 | PARTIAL | Verified app-owned Markdown, exact-path and junction denial, and attached-file receipts. Arbitrary file operations and engine-private execution remain subject to their adapter and host permissions. |
+| A03, A04, A06–A08, P08 | PASS with fixtures | Parallel coordinator work and conversation, persistent spoken worker numbers, targeted cancellation and queued holds. Suspending an already running worker remains unsupported without engine confirmation. |
+| A05, A09–A11, P09, P10 | PARTIAL | Durable dependencies, targeted revision, existing recovery and opt-in runtime-effect gates. Dynamic scheduling priorities, semantic conflict resolution and unknown external outcomes remain subject to existing runtime or model capability. |
+| V04–V07 | PARTIAL | Activity fencing and standalone acknowledgment handling verified with virtual provider events. Physical noise, quiet speech and emotional delivery remain unverified. |
+| M04, M05, M09, M10 | PASS with fixtures | Native recall checks saved synthetic preference, correction, deletion and bot isolation. Current memory and historical excerpts carry distinct provenance. |
+| M06–M08 | PARTIAL | Visible historical chats can be searched when referenced by the caller. Retrieval is bounded and lexical. Semantic project recall and semantic suppression of a forgotten fact in old chats remain open. |
+| P01, P07, P11 | PARTIAL | One-shot creation, read-back, wrong-action refusal and cancellation checked in fixtures. Existing decisions and recurring tools remain in use. Recurring or event-driven behavior via real spoken instructions is unverified for this upgrade. |
+| S01–S09, S13 | PASS with fixtures | Arbitrary virtual durations, rendered passage accounting, restart fencing, replay, interruption and renewal. No new lengthy real narrations were recorded. |
+| S10–S12 | PARTIAL | Duplicate progression and concurrent work measured with simulated audio. Real narrative coherence, semantic repetition and work-announcement timing remain unverified. |
+| D02, D03 | DEFERRED | Physical iPhone and Tailscale tests are excluded from this upgrade. |
+| Q04, Q06, Q09, Q11 | PARTIAL | Runtime and relay safeguards cover supported recovery and scoped receipts. Uncertain third-party side effects, paid provider usage and physical termination require provider-specific confirmation. |
+
 | Incremental cases | Current implementation | Branch verification scope |
 | --- | --- | --- |
 | E05, C04, C10, T02, T09, P01 | External effects have separate receipts. Exact-path gates, scheduling read-back and native mail receipts are available. | Synthetic wrong-path and junction denial, forged-reply suppression, persisted reminder read-back and synthetic SMTP acceptance. Calendar, arbitrary MCP and unconfined engine effects remain unqualified. |

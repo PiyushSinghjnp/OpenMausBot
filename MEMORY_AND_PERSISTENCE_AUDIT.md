@@ -1,5 +1,7 @@
 # Memory and persistence audit
 
+Current notes and historical excerpts have separate relay fields and provenance. Current note retrieval excludes archived and journal entries. Cross-thread transcript search needs a caller reference to past conversation, and its results are historical context. Existing tools still own saved memory. A forgotten entry can appear in retained historical messages, which are treated as past statements. Retrieval is lexical and scoped. [Native recall fixture](scripts/testing/live-gemini.audit.e2e.test.ts)
+
 The native recall tool checks for a recent finalized caller request and uses a short phrase from it. It searches permitted memory indexes and other visible conversations for the selected bot only and redacts bounded excerpts before returning them. The existing index owns correction and supersession rules. Memory mutations remain on the selected agent's existing authorized paths. Chat history and saved narration checkpoints have separate retention. [Incremental verification](NEXT_IMPLEMENTATION_REPORT.md)
 
 Evidence paths outside this repository identify artifacts kept in the local audit workspace. The reports record the results and procedures.
