@@ -24,7 +24,7 @@ interface InternalAttachmentDeps {
   attached(saved: SavedBotAttachment): void;
   remove(path: string): void;
   discard(saved: SavedBotAttachment): void;
-  workspaceRoot(): string | undefined;
+  workspace: { inLocalVm(): boolean; vmRoot: string; roots(): readonly string[]; attachmentsDir: string };
   recordEffect(effect: LiveExecutionEffect): void;
 }
 
@@ -70,9 +70,12 @@ export function createInternalAttachmentRoute(deps: InternalAttachmentDeps): Rou
       return json(res, 200, { ok: true, name: label, bytes: saved.bytes });
     } catch (error) {
       const status = typeof (error as { status?: unknown }).status === "number" ? (error as { status: number }).status : 500;
-      const message = status === 404
-        ? attachNotFound(requestedPath, deps.workspaceRoot())
-        : error instanceof Error ? error.message : "could not attach that file";
+      let message: string;
+      if (status === 404) {
+        const { workspace } = deps;
+        const root = workspace.inLocalVm() ? workspace.vmRoot : workspace.roots().find(path => path !== workspace.attachmentsDir);
+        message = attachNotFound(requestedPath, root);
+      } else message = error instanceof Error ? error.message : "could not attach that file";
       return json(res, status, { error: message });
     }
   };

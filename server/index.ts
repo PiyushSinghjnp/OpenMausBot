@@ -13030,7 +13030,7 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         append: (row) => store.appendMessage(internalCapability.threadId, row), sentInTurn: () => liveTurnByThread.get(internalCapability.threadId),
         attached: (saved) => handoffFiles.attached(internalCapability.roomHandoffId, saved.attachment, saved.bytes), remove: deleteAttachment,
         discard: (saved) => saved.fresh === undefined ? deleteAttachment(saved.attachment.path) : handoffFiles.drop(saved.fresh ? [saved.attachment.path] : []),
-        workspaceRoot: () => localVmThreadTargets.has(internalCapability.threadId) ? VM_WORKSPACE_GUEST : messageFileRootsForThread(internalSender.id, internalCapability.threadId).find((root) => root !== ATTACHMENTS_DIR),
+        workspace: { inLocalVm: () => localVmThreadTargets.has(internalCapability.threadId), vmRoot: VM_WORKSPACE_GUEST, roots: () => messageFileRootsForThread(internalSender.id, internalCapability.threadId), attachmentsDir: ATTACHMENTS_DIR },
         recordEffect: (effect) => recordLiveEffect(internalCapability, effect),
       })], { req, res, url, path, method, auth, json, readBody })) return;
       if (method === "POST" && path === "/api/internal/vm-exec") {
