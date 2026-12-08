@@ -43,9 +43,7 @@ export async function buildAppHostHtml(): Promise<string> {
     platform: "browser",
     // iOS 16 Safari and any Android System WebView of the last few years.
     target: ["safari16", "chrome100"],
-    // esbuild 0.28.2 chose different minified identifiers for this bundle on Windows and Linux.
-    minifySyntax: true,
-    minifyWhitespace: true,
+    minify: true,
     legalComments: "none",
     charset: "utf8",
   });

@@ -29,15 +29,6 @@ export interface LiveCallState {
   error?: string;
 }
 
-export interface LiveCallMessageFields {
-  /** The finished Live call recorded by a call row. */
-  call?: LiveCallRecord;
-  /** The Live call that produced a user request. Replies point at the request through `requestMessageId`. */
-  callId?: string;
-  /** A finalized Gemini conversation turn. The message role identifies the caller or voice model. */
-  voiceTurn?: { callId: string; segmentId: string };
-}
-
 export interface LiveCodexProgressFrame {
   kind: "live.codex.progress";
   callId: string;
@@ -158,38 +149,17 @@ export interface LiveGeminiSession {
   model: string;
   /** ISO time by which the client must connect */
   expires_at: string;
-  /** ISO time by which the same constrained credential may resume a session. */
-  resume_expires_at?: string;
 }
 
 /** A "gemini" call's transport, answered only to the client that started the call; it relays as a "fish" call does. */
 export interface LiveGeminiTransport {
   type: "gemini";
   session: LiveGeminiSession;
-  narrationCheckpoint?: LiveNarrationCheckpoint;
   relayToken: string;
-  /** Browser Gemini 4 call with correlated transcript and work receipts. */
-  native?: true;
   /** The session only hears: its own answers are never played, every utterance the client hears goes to the bot, and
    * the harness's `speech` commands and the bot's replies are spoken with the read-aloud voice. Only for a client that
    * asked for it (`verbatim` on POST /api/live/session). */
   verbatim?: true;
-}
-
-export interface LiveNarrationCheckpoint {
-  id: number;
-  request: string;
-  topic: string;
-  goal: "duration" | "content" | "until_stopped";
-  target?: number;
-  played: number;
-  language: string;
-  style: string;
-  revision: string;
-  continuity: string;
-  lastPassage: string;
-  lastPassageSeconds: number;
-  phase: "paused" | "completed" | "cancelled";
 }
 
 /** An ElevenLabs agent conversation the client opens itself: `signed_url` is a short-lived WebSocket URL ElevenLabs signed for
@@ -216,17 +186,14 @@ export interface LiveElevenLabsTransport {
 /** What the client of a "fish", "gemini" or "elevenlabs" call reports on POST /api/live/relay. Times are ms since the client joined the session. */
 export type LiveFishRelayEvent =
   | { type: "connected" }
-  | { type: "heard"; text: string; startMs: number; endMs: number; segmentId?: string }
-  | { type: "voiceOutput"; segmentId: string; text: string }
+  | { type: "heard"; text: string; startMs: number; endMs: number }
   | { type: "spoke"; startMs: number; endMs: number }
-  | { type: "delegate"; id: string; atMs: number; segmentId?: string }
-  | { type: "voiceQuery"; id: string; query: "status" | "recent" | "recall" | "cancel" | "revise" | "pause" | "resume"; taskId?: string; workerId?: string; segmentId?: string; terms?: string }
-  | { type: "narrationCheckpoint"; checkpoint: LiveNarrationCheckpoint }
+  | { type: "delegate"; id: string; atMs: number }
   | { type: "ended"; reason: string }
   | { type: "error"; code: string };
 
 /** What the harness hands the client of a relayed ("fish", "gemini" or "elevenlabs") call: words for the agent to speak or know (`kind` as on GPT-Live),
  * words the client itself speaks exactly as written (`speech`, only on a `verbatim` call), or the end of the call. */
 export type LiveFishRelayCommand =
-  | { type: "append"; kind: "instructions" | "thinking" | "commentary" | "speech" | "receipt"; content: string; delegationId: string | null }
+  | { type: "append"; kind: "instructions" | "thinking" | "commentary" | "speech"; content: string; delegationId: string | null }
   | { type: "close" };

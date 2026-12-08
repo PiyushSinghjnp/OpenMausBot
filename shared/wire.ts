@@ -2,6 +2,7 @@ import type { ServerFrame } from "../packages/phone-protocol/src/wire.ts";
 
 export * from "../packages/phone-protocol/src/effort-levels.ts";
 export * from "../packages/phone-protocol/src/wire.ts";
+export type { LiveFishRelayCommand, LiveFishRelayEvent, LiveNarrationCheckpoint } from "./live-call-native-wire.ts";
 export { VOICE_PLAYBACK_RATES } from "./voice-playback.ts";
 export type { VoicePlaybackRate } from "./voice-playback.ts";
 
