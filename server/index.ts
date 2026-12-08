@@ -146,7 +146,7 @@ import {
   type Runtime,
 } from "./container-computer.ts";
 import { containerComputerMcp } from "./local-vm-box.ts";
-import { attachedFileLine, attachForTurn, outsideReachGate, readBotFile, saveBotAttachment } from "./bot-attachment.ts"; import { createMediaCards } from "./host/media-cards.ts"; import { createClipCostNotice } from "./host/clip-cost-notice.ts"; import { attachNotFound } from "./attach-file-hint.ts"; import { cacheKeepWarmUnavailableReason } from "./claude-endpoints.ts";
+import { outsideReachGate, readBotFile, saveBotAttachment } from "./bot-attachment.ts"; import { createMediaCards } from "./host/media-cards.ts"; import { createClipCostNotice } from "./host/clip-cost-notice.ts"; import { createInternalAttachmentRoute } from "./routes/internal-attachment.ts"; import { cacheKeepWarmUnavailableReason } from "./claude-endpoints.ts";
 import {
   cacheUntilConfigChanges,
   ensureDirs,
@@ -321,7 +321,7 @@ import { voiceNoteFailure } from "./tts/errors.ts";
 import { createDecider, deciderReady, describeDecider } from "./decider/index.ts"; import { priorTurnUsedTools, resolveTurnEffort, effortAsVariant, turnEffortMessage } from "./decider/turn-effort.ts"; import { createExtractor, describeHelpers } from "./extractor/index.ts";
 import { createStopLineRoutes } from "./routes/stop-line.ts"; import { createSuggestedReplyRoutes } from "./routes/suggested-reply.ts"; import { createSideQuestionRoutes } from "./routes/side-question.ts"; import { sideActor, sideConversations } from "./side-conversations.ts"; import { lightModelFor } from "./suggested-reply/light-model.ts"; import { createSkillBurgerRoutes } from "./skill-burger/routes.ts"; import { migrateBotBurgers, skillBurgerEnabled } from "./skill-burger/store.ts"; import { createSkillBurgerRuns } from "./skill-burger/runs.ts"; import { createBurgerDesk } from "./skill-burger/desk.ts"; import { decideRoomResponder } from "./decider/room-routing.ts"; import { roomRoutingInput } from "./host/room-routing-input.ts";
 import { autoRoomDefault, lastAddressedBot, roomTurnMembers } from "./room-routing-members.ts";
-import { automationEffect, createLiveHost, createLiveWorkerEffectVerifier, findNativeVoiceSource } from "./host/live-host.ts";
+import { automationEffect, createLiveHost, createLiveRuntimeModels, createLiveWorkerEffectVerifier, findNativeVoiceSource } from "./host/live-host.ts";
 import { liveSettingsFor, liveSettingsForClient } from "./live-settings.ts"; import { liveScopeRefusal } from "./live-access.ts";
 import { spokenLineFields } from "./live-call-record.ts"; import { finalTurnBlock, noteGroupTurn, roomRoundPasses, roomTurnsPerMember, turnsPerMemberPatch, turnsSince } from "./room-round-turns.ts";
 import { narrateTool } from "./tts/speech-text.ts";
@@ -460,7 +460,7 @@ import { activeRoutinesContext } from "./active-routines-context.ts";
 import { createRefusedHandoffs } from "./host/refused-handoffs.ts"; import { createRefusedLending } from "./host/refused-lending.ts"; import { automationContextText, createAutomationReports, newestAutomationLines, routineRunNeedsReview } from "./automation-reports.ts"; import { createAutomationDestinations } from "./automation-destinations.ts"; import { createTeamRoutines } from "./host/team-routines.ts"; import { botOwner } from "../shared/bot-owner.ts"; import { forgetMember } from "./bot-owners.ts"; import { createProactive } from "./host/proactive.ts"; import { createFirstHourHooks, startFirstHour, welcomeDonePatch } from "./host/first-hour-host.ts"; import { greetingMessage } from "./host/first-hour.ts"; import { READ_AND_DRAFT_PARTS, READ_AND_DRAFT_REFUSAL, READ_AND_DRAFT_TOOLS, recordsAnswer } from "./read-and-draft.ts"; import { createPresenceRoutes } from "./routes/presence.ts"; import { needsYouNow } from "./today.ts"; import { createTeamPresenceHost } from "./host/team-presence-host.ts";
 import { engineLabel, LimitResetClock, nearLimitNote } from "./limit-resets.ts"; import { loadPlanUsage, planAccountsFromInstances } from "./plan-usage.ts"; import { LimitFailovers, limitBackupAllowed } from "./limit-failover.ts"; import { createLimitResetRoutes, type LimitResetRouteDeps } from "./routes/limit-resets.ts"; import { continueAfterLimitEnabled, createContinueAfterLimit } from "./host/continue-after-limit.ts";
 import { spokenPaths } from "./live-file-scope.ts";
-import { authorizesSpokenAttachment, MANAGED_LIVE_REPORT_INSTRUCTIONS, wantsManagedMarkdown } from "./live-artifact.ts";
+import { MANAGED_LIVE_REPORT_INSTRUCTIONS, wantsManagedMarkdown } from "./live-artifact.ts";
 import { agentRoutine, parseTriggerRequest, triggerTarget } from "./trigger-tools.ts"; import { WebhookRequestError, WebhookRequestService } from "./webhook-requests.ts"; import { createAppTriggerHost } from "./app-trigger-host.ts";
 import { appliesNow, directApply, ownSkillWriteApplies, UNDO_STALE, type DirectApply } from "./direct-apply.ts";
 import { createTeamMemoryRequests } from "./team-memory-requests.ts";
@@ -1597,7 +1597,6 @@ type InternalCapability = {
   connectorsFor?: string;
   gmailDrafts?: Set<string>;
 };
-const MAX_ATTACHED_FILES_PER_TURN = 10;
 const MAX_ROOM_POSTS_PER_TURN = 3;
 const MAX_CREATED_BOTS_PER_TURN = 4;
 const MAX_CREATED_BOT_INSTRUCTIONS = 4_000;
@@ -4900,7 +4899,10 @@ const stoppedTurns = new Map<string, string | undefined>(), personStops = new Pe
 const liveTurns = new LiveTurns((threadId) => { const owner = store.botByThread(threadId); return owner ? threadBusy(owner.id, threadId) : groupSpeakers.has(threadId); });
 const settlingTurns = new Set<string>();
 const sessionModelByThread = threadMaps.track(new Map<string, string>());
-const liveDispatchedModel = threadMaps.track(new Map<string, { generation: string; selection: ModelSelection; reportedModel?: string }>());
+const liveRuntimeModels = createLiveRuntimeModels(threadMaps.track(new Map()), {
+  generation: (threadId) => directTurnGenerationByThread.get(threadId), engine: (threadId) => runningTurnEngines.get(threadId)?.instanceId,
+  fallbackModel: (threadId) => quickFallback.routedModel(threadId),
+});
 const nativeReviewNoticed = threadMaps.track(new Set<string>());
 const providerLabel = (provider: string): string => {
   const bare = provider.replace(/Agent$/, "");
@@ -6368,11 +6370,7 @@ bus.subscribe((event: RuntimeEvent) => {
       if (bot && event.sessionId && event.providerInstanceId) {
         store.setResumeCursor(bot.id, event.providerInstanceId, event.sessionId, event.threadId);
       }
-      const dispatched = liveDispatchedModel.get(event.threadId);
-      if (!replayed && dispatched && event.model && event.providerInstanceId === dispatched.selection.instanceId &&
-          directTurnGenerationByThread.get(event.threadId) === dispatched.generation && turnEngine === event.providerInstanceId) {
-        dispatched.reportedModel = event.model;
-      }
+      if (!replayed) liveRuntimeModels.report(event.threadId, event.providerInstanceId, event.model, turnEngine);
       if (typeof event.model === "string" && event.model) sessionModelByThread.set(event.threadId, event.model); if (bot && event.mcpFailed?.length) mcpServersHost.health.engineFailed(bot.id, event.mcpFailed); const reconnecting = event.mcpFailed?.length && (bot ?? speaker) ? retryBrokeredMcp({ botId: bot?.id ?? speaker!.botId, threadId: event.threadId }, event.mcpFailed) : []; if (reconnecting.length) pushMessage({ role: "bot", kind: "activity", tool: { name: mcpReconnectLine(reconnecting, threadLanguage(event.threadId)), ok: false } });
       break;
     }
@@ -8307,7 +8305,7 @@ async function beginTurn(
       if (strictResume && !(opts?.cardContinuation && continuingRoutine) && dispatchedConfig !== plannedConfig) dispatchContext = decideContext(dispatchedConfig);
       // Before sendTurn: an adapter may emit the whole turn before it resolves.
       handoffs.dispatching(threadId, dispatchClaimId, dispatchContext.handoff);
-      liveDispatchedModel.set(threadId, { generation: dispatchClaimId, selection: { instanceId, model } });
+      liveRuntimeModels.dispatch(threadId, dispatchClaimId, { instanceId, model });
       const clock = takesTurnClock(userTurnText) ? turnClockLine(Date.now(), hostTimeZone()) + nearLimitNote(runsOnOwnSubscription(instanceId) ? undefined : limitClock.limit(instanceId), engineName(instanceId), hostTimeZone()) : "";
       const shareNote = skillsHost.shareNote(bot, threadId, Boolean(privateWorkspace)), opensNoFiles = !worksInWorkspace || guestConfined || linkLimited;
       const startupRecovery = (opts?.automaticRecoveryIndex ?? 0) < startupBackups(liveBot ?? bot, cfg.automaticRecovery).length; const posted = unreadThreadPosts(store.activePath(threadId)); // post_to_thread messages left here since its last run
@@ -12276,7 +12274,7 @@ ROUTES.push(createBrowserViewerRoutes({
 }));
 const internalToolRoutes = createInternalToolRoutes({ botUsage: { dataDir: DATA_DIR, guestDriven: cloudGuestDriven, caps: () => cfg.usageCaps, onPlan: (id) => registry.lastSnapshot(id)?.billing === "subscription", readableFrom: (threadId) => readableByThreadAudience(threadId, threadReadableFrom(threadId)), crossThreadReads: () => Boolean(CLOUD_HOME || ownHome.ownServer()), canReadCapTotals: () => Boolean(ownHome.ownServer() || (CLOUD_PERSONAL && cloudHome?.solo())) && !sessions.hasChatOnlyAccess(), knownThread: (botId, threadId) => Boolean(connectorThread(botId, threadId)) }, engineLimits: { instances: () => registry.instances(), configs: () => instanceConfigs(cfg), status: (instanceId) => registry.knownSnapshot(instanceId), load: (accounts) => loadPlanUsage({ accounts }), audienceOf: (threadId) => teamHost.audienceOf(threadId), guestDriven: cloudGuestDriven, dataDir: DATA_DIR }, helpers: { decider, extractor }, whatChanged: { dataDir: DATA_DIR, attachmentsDir: ATTACHMENTS_DIR, messages: (threadId) => store.messagesFor(threadId) }, notifications: { bot: (id) => store.bot(id), team: sharedMembership, broadcast }, xResearch: { credential: () => researchCredential(cfg.treg?.key), botEnabled: (botId) => store.bot(botId)?.xResearch !== false, cloudHome: CLOUD_HOME !== null, researchOff: () => researchAvailability.refused() }, appPublisher }); const waitRoutes = createWaitRoutes({ waits: botWaits, cloudHome: Boolean(CLOUD_HOME), sleeps: Boolean(CLOUD_HOME) && CLOUD_TEAM === null }); ROUTES.push(createXConnectorRoutes({ credential: () => researchCredential(cfg.treg?.key), included: () => xCredential(), unavailable: () => xResearchStatus().unavailable === true }));
 
-const { calls: liveCalls, routes: liveRoutes, reportLiveWorker: emitLiveWorkerUpdate, finishVoiceDocumentForAssignment, nativeRequestAt, voiceScheduleScope, recordLiveEffect } = createLiveHost({
+const { calls: liveCalls, routes: liveRoutes, reportLiveWorker: emitLiveWorkerUpdate, finishVoiceDocumentForAssignment, nativeRequestAt, profileChangeRefusal, voiceScheduleScope, recordLiveEffect } = createLiveHost({
   store, cfg, sessions, coordinator, dataDir: DATA_DIR, localCodex: DESKTOP_MANAGED && !CLOUD_HOME && !HOSTED_WORKSPACE, cloudHome: Boolean(CLOUD_HOME),
   adminActivityRecording, appLanguage, turnSelection, modelName, threadTitleGate,
   ...(CLOUD_HOME || CLOUD_TEAM || HOSTED_WORKSPACE ? {} : { checkBacks, checkBackZone: () => proactive.brief.timeZone() ?? routineTimeZone(),
@@ -12286,12 +12284,7 @@ const { calls: liveCalls, routes: liveRoutes, reportLiveWorker: emitLiveWorkerUp
         routineRun: Boolean(activeRoutineRunForThread(threadId)), outsideDriven: outsideDrivenThread(threadId) || outsideWorkStaysHere(threadId),
         personStarted: true, guest: cloudGuestDriven(threadId) });
     } }),
-  runningModel: (threadId) => {
-    const running = liveDispatchedModel.get(threadId);
-    if (!running || runningTurnEngines.get(threadId)?.instanceId !== running.selection.instanceId ||
-        running.generation !== directTurnGenerationByThread.get(threadId)) return;
-    return { ...running.selection, model: quickFallback.routedModel(threadId) ?? running.reportedModel ?? running.selection.model };
-  }, directRequest: (threadId) => directRequestOwners.get(threadId),
+  runningModel: liveRuntimeModels.running, directRequest: (threadId) => directRequestOwners.get(threadId),
   generation: (threadId) => directTurnGenerationByThread.get(threadId), coordinationNode: (generation) => directCoordinationSettlers.get(generation)?.nodeId,
   runningAdapter: (threadId) => runningTurnEngines.get(threadId)?.adapter, openPersonCard, visibleFor: (auth) => visibleTo(viewerFor(auth)),
   actorKey, acceptDirectSend, messageSender, runActor, sendIdFor: (auth) => phones.sendIdFor(auth), markTaskContextExternallyUpdated,
@@ -13023,48 +13016,23 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         shown: (id) => !proactive.fence.confines(id) && !botApiThread(id) && (CLOUD_TEAM ? teamHost.readableFrom(internalCapability.threadId)(id) : cloudLendingView(internalCapability) ? cloudOwnerOnlyThread(id) : true), shownIn: () => { const lent = !CLOUD_TEAM && cloudLendingView(internalCapability); return (id) => !proactive.fence.confines(id) && !botApiThread(id) && (CLOUD_TEAM ? teamHost.readableFrom(internalCapability.threadId)(id) : lent ? cloudOwnerOnlyThread(id) : true); },
         threadBusy, queuedThreadPosition, queuedReason: queuedStatus, readBody: readInternalBody,
       }), createToolTimingRoute(usageTrace, internalCapability.threadId)], { req, res, url, path, method, auth, json, readBody })) return;
-      if (method === "POST" && path === "/api/internal/attach-file") {
-        const from = internalSender;
-        const threadId = internalCapability.threadId;
-        const source = connectorThread(from.id, threadId);
-        if (!source) return json(res, 403, { error: "source conversation does not belong to sender" });
-        const voice = nativeRequestAt(internalCapability);
-        if (voice && !authorizesSpokenAttachment(voice.source.text ?? "")) {
-          return json(res, 403, { error: "The current caller request did not authorize sending an attachment to chat." });
-        }
-        const body = await readInternalBody();
-        const requestedPath = typeof body.path === "string" ? body.path : "";
-        const requestedName = typeof body.name === "string" ? body.name : undefined;
-        try {
-          const vm = await attachmentVmForTurn(internalCapability), level = () => roomTurnLevels.forRequest(threadId, internalCapability.botId, () => sourceApprovalMode(internalCapability.botId, threadId)), outsideReach = outsideReachGate(() => !cloudGuestDriven(threadId) && !botApiThread(threadId) && (linkLimits.held(threadId)?.level(level(), "attach_file") ?? level()) === "full", () => botBox.enabled() || botBox.refusing());
-          const outcome = await attachForTurn(internalCapability, MAX_ATTACHED_FILES_PER_TURN, {
-            save: () => saveTurnFile(internalCapability, from.id, vm, requestedPath, requestedName, Boolean(internalCapability.roomHandoffId), outsideReach),
-            stillLive: () => internalCapabilityIsActive({ ...internalCapability, ...(vm ? { localVmTarget: vm } : {}) }) &&
-              connectorThread(from.id, threadId) !== null && outsideReach.holds(),
-            publish: (saved) => { if (saved.fresh === undefined && mediaCards.shows(threadId, liveTurnByThread.get(threadId), saved.attachment.kind === "audio" ? undefined : saved.attachment.source)) return deleteAttachment(saved.attachment.path); const attached = store.appendMessage(threadId, attachedFileLine(saved.attachment, liveTurnByThread.get(threadId),
-              source.group ? { botId: from.id, name: from.name, color: from.color } : undefined)); handoffFiles.attached(internalCapability.roomHandoffId, saved.attachment, saved.bytes);
-              if (attached.attachments?.some(file => file.path === saved.attachment.path)) recordLiveEffect(internalCapability, { kind: "attachment", operation: "attached", effectId: attached.id, toolCallId: `attach_file-${attached.id}`, purpose: saved.attachment.kind === "file" ? saved.attachment.name : undefined }); },
-            discard: (saved) => saved.fresh === undefined ? deleteAttachment(saved.attachment.path) : handoffFiles.drop(saved.fresh ? [saved.attachment.path] : []),
-          });
-          if (outcome.status === "limit") {
-            return json(res, 429, { error: `You already attached ${MAX_ATTACHED_FILES_PER_TURN} files this turn. Put the rest in one document or archive summary instead.` });
-          }
-          if (outcome.status === "ended") {
-            return json(res, 409, { error: "This turn ended before the file could be attached, so nothing was posted." });
-          }
-          const { saved } = outcome;
-          const label = saved.attachment.kind === "file"
-            ? saved.attachment.name
-            : (requestedName?.trim() || requestedPath.split(/[\\/]/).at(-1) || "image");
-          return json(res, 200, { ok: true, name: label, bytes: saved.bytes });
-        } catch (error) {
-          const status = typeof (error as { status?: unknown }).status === "number" ? (error as { status: number }).status : 500;
-          const message = status === 404
-            ? attachNotFound(requestedPath, localVmThreadTargets.has(threadId) ? VM_WORKSPACE_GUEST : messageFileRootsForThread(from.id, threadId).find((root) => root !== ATTACHMENTS_DIR))
-            : error instanceof Error ? error.message : "could not attach that file";
-          return json(res, status, { error: message });
-        }
-      }
+      if (await dispatchRoutes([createInternalAttachmentRoute({
+        turn: internalCapability, readBody: readInternalBody,
+        conversation: () => { const source = connectorThread(internalSender.id, internalCapability.threadId); return source ? { from: source.group ? { botId: internalSender.id, name: internalSender.name, color: internalSender.color } : undefined } : undefined; },
+        spokenRequest: () => { const voice = nativeRequestAt(internalCapability); return voice ? voice.source.text ?? "" : undefined; },
+        prepare: async () => {
+          const { threadId, botId, roomHandoffId } = internalCapability, vm = await attachmentVmForTurn(internalCapability);
+          const level = () => roomTurnLevels.forRequest(threadId, botId, () => sourceApprovalMode(botId, threadId));
+          const outsideReach = outsideReachGate(() => !cloudGuestDriven(threadId) && !botApiThread(threadId) && (linkLimits.held(threadId)?.level(level(), "attach_file") ?? level()) === "full", () => botBox.enabled() || botBox.refusing());
+          return { save: (path, name) => saveTurnFile(internalCapability, internalSender.id, vm, path, name, Boolean(roomHandoffId), outsideReach), stillLive: () => internalCapabilityIsActive({ ...internalCapability, ...(vm ? { localVmTarget: vm } : {}) }) && connectorThread(internalSender.id, threadId) !== null && outsideReach.holds() };
+        },
+        alreadyShown: ({ attachment }) => mediaCards.shows(internalCapability.threadId, liveTurnByThread.get(internalCapability.threadId), attachment.kind === "audio" ? undefined : attachment.source),
+        append: (row) => store.appendMessage(internalCapability.threadId, row), sentInTurn: () => liveTurnByThread.get(internalCapability.threadId),
+        attached: (saved) => handoffFiles.attached(internalCapability.roomHandoffId, saved.attachment, saved.bytes), remove: deleteAttachment,
+        discard: (saved) => saved.fresh === undefined ? deleteAttachment(saved.attachment.path) : handoffFiles.drop(saved.fresh ? [saved.attachment.path] : []),
+        workspaceRoot: () => localVmThreadTargets.has(internalCapability.threadId) ? VM_WORKSPACE_GUEST : messageFileRootsForThread(internalSender.id, internalCapability.threadId).find((root) => root !== ATTACHMENTS_DIR),
+        recordEffect: (effect) => recordLiveEffect(internalCapability, effect),
+      })], { req, res, url, path, method, auth, json, readBody })) return;
       if (method === "POST" && path === "/api/internal/vm-exec") {
         const threadId = internalCapability.threadId;
         if (!connectorThread(internalSender.id, threadId)) {
@@ -13255,11 +13223,8 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         }
       }
       if (method === "POST" && path === "/api/internal/profile-requests") {
-        const workerId = nativeRequestAt(internalCapability)?.workerId;
-        const assignment = workerId ? coordinator.node(workerId) : undefined;
-        if (assignment?.runningRevision) {
-          return json(res, 403, { error: "The caller revised this assignment only. A separate request is required to change a bot's standing profile." });
-        }
+        const refusal = profileChangeRefusal(internalCapability);
+        if (refusal) return json(res, 403, { error: refusal });
         const parsed = z.object({
           fromBotId: z.string().min(1).max(128),
           fromThreadId: z.string().min(1).max(128),

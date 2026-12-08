@@ -40,6 +40,30 @@ import type { ThreadTitleGate } from "./thread-titles.ts";
 type TurnScope = { botId: string; threadId: string; generation: string };
 type RequestOwner = { messageId?: string; stopped?: boolean; generations: ReadonlySet<string> };
 
+type DispatchedModel = { generation: string; selection: ModelSelection; reportedModel?: string };
+
+export function createLiveRuntimeModels(
+  tracked: Map<string, DispatchedModel>,
+  deps: { generation(threadId: string): string | undefined; engine(threadId: string): string | undefined; fallbackModel(threadId: string): string | undefined },
+) {
+  return {
+    dispatch: (threadId: string, generation: string, selection: ModelSelection) => {
+      tracked.set(threadId, { generation, selection });
+    },
+    report: (threadId: string, provider: string | undefined, model: string | null | undefined, turnEngine: string | null | undefined) => {
+      const record = tracked.get(threadId);
+      if (record && model && provider === record.selection.instanceId && turnEngine === provider && deps.generation(threadId) === record.generation) {
+        record.reportedModel = model;
+      }
+    },
+    running: (threadId: string): ModelSelection | undefined => {
+      const record = tracked.get(threadId);
+      if (!record || deps.engine(threadId) !== record.selection.instanceId || deps.generation(threadId) !== record.generation) return;
+      return { ...record.selection, model: deps.fallbackModel(threadId) ?? record.reportedModel ?? record.selection.model };
+    },
+  };
+}
+
 export function findNativeVoiceSource(store: Pick<Store, "activePath">, threadId: string, row: Message | undefined): Message | undefined {
   if (!row?.replyToId || row.via !== "call") return;
   const source = store.activePath(threadId).find((line) => line.id === row.replyToId);
@@ -181,6 +205,12 @@ export function createLiveHost(deps: LiveHostDeps) {
     const source = findNativeVoiceSource(store, root.threadId, row);
     return row && source ? { row, source, botId: root.botId, threadId: root.threadId,
       ...(worker.id !== root.id ? { workerId: worker.id } : {}) } : undefined;
+  }
+  function profileChangeRefusal(capability: TurnScope): string | undefined {
+    const workerId = nativeRequestAt(capability)?.workerId;
+    if (workerId && coordinator.node(workerId)?.runningRevision) {
+      return "The caller revised this assignment only. A separate request is required to change a bot's standing profile.";
+    }
   }
   function voiceScheduleScope(capability: TurnScope) {
     const native = nativeRequestAt(capability);
@@ -616,5 +646,5 @@ export function createLiveHost(deps: LiveHostDeps) {
       return liveSettingsFor(cfg);
     },
   });
-  return { calls: liveCalls, routes, reportLiveWorker, finishVoiceDocumentForAssignment, nativeRequestAt, voiceScheduleScope, recordLiveEffect };
+  return { calls: liveCalls, routes, reportLiveWorker, finishVoiceDocumentForAssignment, nativeRequestAt, profileChangeRefusal, voiceScheduleScope, recordLiveEffect };
 }
