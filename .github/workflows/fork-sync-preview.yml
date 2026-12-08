@@ -10,7 +10,7 @@ jobs:
   preview:
     if: github.event.repository.fork
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -20,10 +20,30 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -o pipefail
           metadata=$(gh api "repos/$GITHUB_REPOSITORY")
           parent=$(jq -er '.parent.full_name' <<< "$metadata")
           branch=$(jq -er '.parent.default_branch' <<< "$metadata")
           [[ "$parent" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
           git check-ref-format "refs/heads/$branch"
           git fetch --no-tags -- "https://github.com/$parent.git" "refs/heads/$branch"
-          node scripts/preview-fork-sync.mjs HEAD FETCH_HEAD
+          node scripts/preview-fork-sync.mjs HEAD FETCH_HEAD | tee "$RUNNER_TEMP/openmaus-merge-preview"
+          tree=$(head -n 1 "$RUNNER_TEMP/openmaus-merge-preview")
+          test "$(git cat-file -t "$tree")" = tree
+          snapshot=$(git -c user.name="Fork sync preview" -c user.email="preview@localhost" commit-tree "$tree" -p HEAD -m "Isolated fork sync preview")
+          git worktree add --detach "$RUNNER_TEMP/openmaus-merge-build" "$snapshot"
+      - uses: pnpm/action-setup@ff378ebe6b225b0680b81c1ad4498ae0d1d3a5e3 # v6.0.10
+        with:
+          package_json_file: ${{ runner.temp }}/openmaus-merge-build/package.json
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+      - name: Build and test the preview tree
+        working-directory: ${{ runner.temp }}/openmaus-merge-build
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run lint
+          pnpm run build
+          pnpm exec vitest run scripts/gen-app-fixtures.test.ts scripts/testing/file-size-ratchet.test.ts server/drivers/agents-catalog-wire.test.ts server/drivers/agents-bridge-wire.test.ts server/drivers/agents-tool-cues.test.ts server/runtime/runtime.test.ts server/live-call-controller.test.ts

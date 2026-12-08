@@ -10,6 +10,7 @@ import { createComputerSharing } from "../electron/computer-sharing.mjs";
 
 import { removeTempDir, waitForExit } from "./testing/cleanup.ts";
 import { freePortBlock } from "./testing/ports.ts";
+import { hostTimeout } from "./testing/host-timeout.ts";
 
 const SERVER_DIR = dirname(fileURLToPath(import.meta.url));
 const FAKE_CLAUDE_CLI = join(SERVER_DIR, "testing", "fake-claude-cli.ts");
@@ -83,19 +84,21 @@ beforeAll(async () => {
       USERPROFILE: home,
       OMB_PORT: String(PORT),
       OMB_WEBHOOK_PORT: String(WEBHOOK_PORT),
+      OMB_DISABLE_MODEL_MANIFEST_FETCH: "1",
       OMB_TEST_INTERNAL_CAPABILITY_KEY: TEST_CAPABILITY_KEY,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
   child.stderr?.on("data", (chunk) => (stderr += String(chunk)));
-  const deadline = Date.now() + 20_000;
+  const deadline = Date.now() + hostTimeout(20_000);
   for (;;) {
+    if (child.exitCode !== null || child.signalCode !== null) throw new Error(`server exited during boot. stderr:\n${stderr}`);
     try { if ((await fetch(`${BASE}/api/health`)).ok) break; } catch {}
     if (Date.now() > deadline) throw new Error(`server never came up. stderr:\n${stderr}`);
     await new Promise((wake) => setTimeout(wake, 150));
   }
   botId = String(((await api("POST", "/api/bots", { name: "Gate fixture bot" })).body.bot as { id: string }).id);
-}, 60_000);
+}, hostTimeout(60_000));
 
 afterAll(async () => {
   await waitForExit(child, { signal: "SIGTERM" });
