@@ -1,11 +1,11 @@
 const assignmentFields = new Map<string, { description: string; prerequisite: string; insertBefore?: string }>([
   ["coordinate_bots", {
-    description: "Assign work or ask a teammate. Use 1-4 IDs from list_bots and include constraints, done_when and needed files. Work goes to this room or your standing thread with the teammate. End your turn; results resume you here. Verify them and use rework true for corrections. End your turn to reply to your requester or their ancestors. Avoid acknowledgements to finished workers and unchanged retries after refusal.",
+    description: "Use for work a teammate owns. The one way to hand work on. Give 1-4 IDs from list_bots, constraints, done_when and files. Results return here and resume you, so end your turn after sending. Never target whoever assigned you this work or anyone above it. End your turn to reply to them. Verify results and use rework true for corrections. Avoid acknowledgements to finished teammates and unchanged retries after refusal.",
     prerequisite: "Assignment IDs returned by earlier calls under this same request. Start after all finish successfully. Independent assignments can run in parallel.",
     insertBefore: "answers",
   }],
   ["start_thread", {
-    description: "Open a separate job on yourself without switching the selected conversation. Give a short title and complete instructions. Mention it as #Title. For a second opinion use model_selection from list_models and report_back true. Open up to five per turn. A self-opened job cannot open additional jobs. Use coordinate_bots for teammates. On refusal, tell the person what could not open.",
+    description: "Use for separate jobs asked for, or a second model's opinion. Opens a job on yourself. Give a short title and complete instructions; mention it as #Title. For a second opinion use model_selection from list_models and report_back true. Open up to five per turn; a self-opened job cannot open more. To hand off work, use coordinate_bots for teammates (thread \"new\" opens a fresh thread on them). On refusal, do not retry it.",
     prerequisite: "With report_back true, wait for these existing assignment IDs from the same request to finish successfully.",
   }],
 ]);

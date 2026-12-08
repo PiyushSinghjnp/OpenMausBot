@@ -321,7 +321,7 @@ import { voiceNoteFailure } from "./tts/errors.ts";
 import { createDecider, deciderReady, describeDecider } from "./decider/index.ts"; import { priorTurnUsedTools, resolveTurnEffort, effortAsVariant, turnEffortMessage } from "./decider/turn-effort.ts"; import { createExtractor, describeHelpers } from "./extractor/index.ts";
 import { createStopLineRoutes } from "./routes/stop-line.ts"; import { createSuggestedReplyRoutes } from "./routes/suggested-reply.ts"; import { createSideQuestionRoutes } from "./routes/side-question.ts"; import { sideActor, sideConversations } from "./side-conversations.ts"; import { lightModelFor } from "./suggested-reply/light-model.ts"; import { createSkillBurgerRoutes } from "./skill-burger/routes.ts"; import { migrateBotBurgers, skillBurgerEnabled } from "./skill-burger/store.ts"; import { createSkillBurgerRuns } from "./skill-burger/runs.ts"; import { createBurgerDesk } from "./skill-burger/desk.ts"; import { decideRoomResponder } from "./decider/room-routing.ts"; import { roomRoutingInput } from "./host/room-routing-input.ts";
 import { autoRoomDefault, lastAddressedBot, roomTurnMembers } from "./room-routing-members.ts";
-import { automationEffect, createLiveHost } from "./host/live-host.ts";
+import { automationEffect, createLiveHost, findNativeVoiceSource } from "./host/live-host.ts";
 import { liveSettingsFor, liveSettingsForClient } from "./live-settings.ts"; import { liveScopeRefusal } from "./live-access.ts";
 import { spokenLineFields } from "./live-call-record.ts"; import { finalTurnBlock, noteGroupTurn, roomRoundPasses, roomTurnsPerMember, turnsPerMemberPatch, turnsSince } from "./room-round-turns.ts";
 import { narrateTool } from "./tts/speech-text.ts";
@@ -4032,7 +4032,7 @@ const handedLines: HandedLineDeps | undefined = CLOUD_TEAM ? undefined : { store
       const rows = turnRows(node);
       const request = !node.parentId && !node.groupId ? store.activePath(node.threadId).findLast((row) =>
         row.role === "user" && !row.voiceTurn && row.at <= (node.startedAt ?? node.createdAt)) : undefined;
-      if (node.executions > 0 && (coordinator.node(node.rootId)?.voiceRequestId || nativeVoiceSource(node.threadId, request))) {
+      if (node.executions > 0 && (coordinator.node(node.rootId)?.voiceRequestId || findNativeVoiceSource(store, node.threadId, request))) {
         return ["voice request may have already acted; verify the outcome before starting a new request"];
       }
       return outwardActions(rows);
@@ -7618,7 +7618,7 @@ async function beginTurn(
   directTurnDispatchClaims.set(threadId, { id: dispatchClaimId, botId, threadId, phase: "setup" }); liveTurns.dispatchStarted(threadId);
   directTurnBots.set(threadId, bot);
   beginInternalCapabilityGeneration(threadId, dispatchClaimId);
-  const callSource = nativeVoiceSource(threadId, userMessage);
+  const callSource = findNativeVoiceSource(store, threadId, userMessage);
   if (!opts?.coordination && !opts?.compactOnly && (!opts?.cardContinuation || opts.goalRunId || opts.ownRoot)) {
     const opener = handoffOpener({ botId: bot.id, threadId }, threadId);
     coordinator.beginTurn({ id: dispatchClaimId, address: { botId: bot.id, threadId }, brief: resolvedImages.text,
@@ -7794,7 +7794,7 @@ async function beginTurn(
       const workNode = coordinator.node(opts?.coordination?.id ?? dispatchClaimId);
       const voiceRoot = workNode && coordinator.node(workNode.rootId);
       const voiceRow = voiceRoot?.voiceRequestId ? store.activePath(voiceRoot.threadId).find((row) => row.id === voiceRoot.voiceRequestId) : undefined;
-      const originalVoiceSource = callSource ?? (voiceRoot && nativeVoiceSource(voiceRoot.threadId, voiceRow));
+      const originalVoiceSource = callSource ?? (voiceRoot && findNativeVoiceSource(store, voiceRoot.threadId, voiceRow));
       const voiceWrite = callSource || voiceRoot?.voiceRequestId ? {
         targets: spokenPaths(originalVoiceSource?.text ?? ""),
         verified: (path: string, toolCallId: string) => recordLiveEffect({ botId: bot.id, threadId, generation: dispatchClaimId },
@@ -12260,7 +12260,7 @@ ROUTES.push(createBrowserViewerRoutes({
 }));
 const internalToolRoutes = createInternalToolRoutes({ botUsage: { dataDir: DATA_DIR, guestDriven: cloudGuestDriven, caps: () => cfg.usageCaps, onPlan: (id) => registry.lastSnapshot(id)?.billing === "subscription", readableFrom: (threadId) => readableByThreadAudience(threadId, threadReadableFrom(threadId)), crossThreadReads: () => Boolean(CLOUD_HOME || ownHome.ownServer()), canReadCapTotals: () => Boolean(ownHome.ownServer() || (CLOUD_PERSONAL && cloudHome?.solo())) && !sessions.hasChatOnlyAccess(), knownThread: (botId, threadId) => Boolean(connectorThread(botId, threadId)) }, engineLimits: { instances: () => registry.instances(), configs: () => instanceConfigs(cfg), status: (instanceId) => registry.knownSnapshot(instanceId), load: (accounts) => loadPlanUsage({ accounts }), audienceOf: (threadId) => teamHost.audienceOf(threadId), guestDriven: cloudGuestDriven, dataDir: DATA_DIR }, helpers: { decider, extractor }, whatChanged: { dataDir: DATA_DIR, attachmentsDir: ATTACHMENTS_DIR, messages: (threadId) => store.messagesFor(threadId) }, notifications: { bot: (id) => store.bot(id), team: sharedMembership, broadcast }, xResearch: { credential: () => researchCredential(cfg.treg?.key), botEnabled: (botId) => store.bot(botId)?.xResearch !== false, cloudHome: CLOUD_HOME !== null, researchOff: () => researchAvailability.refused() }, appPublisher }); const waitRoutes = createWaitRoutes({ waits: botWaits, cloudHome: Boolean(CLOUD_HOME), sleeps: Boolean(CLOUD_HOME) && CLOUD_TEAM === null }); ROUTES.push(createXConnectorRoutes({ credential: () => researchCredential(cfg.treg?.key), included: () => xCredential(), unavailable: () => xResearchStatus().unavailable === true }));
 
-const { calls: liveCalls, routes: liveRoutes, reportLiveWorker: emitLiveWorkerUpdate, nativeVoiceSource, nativeRequestAt, voiceScheduleScope, recordLiveEffect } = createLiveHost({
+const { calls: liveCalls, routes: liveRoutes, reportLiveWorker: emitLiveWorkerUpdate, nativeRequestAt, voiceScheduleScope, recordLiveEffect } = createLiveHost({
   store, cfg, sessions, coordinator, dataDir: DATA_DIR, localCodex: DESKTOP_MANAGED && !CLOUD_HOME && !HOSTED_WORKSPACE, cloudHome: Boolean(CLOUD_HOME),
   adminActivityRecording, appLanguage, turnSelection, modelName, threadTitleGate,
   runningModel: (threadId) => directTurnBots.get(threadId)?.modelSelection, directRequest: (threadId) => directRequestOwners.get(threadId),

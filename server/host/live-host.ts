@@ -33,6 +33,18 @@ import type { ThreadTitleGate } from "./thread-titles.ts";
 type TurnScope = { botId: string; threadId: string; generation: string };
 type RequestOwner = { messageId?: string; stopped?: boolean; generations: ReadonlySet<string> };
 
+export function findNativeVoiceSource(store: Pick<Store, "activePath">, threadId: string, row: Message | undefined): Message | undefined {
+  if (!row?.replyToId || row.via !== "call") return;
+  const source = store.activePath(threadId).find((line) => line.id === row.replyToId);
+  return isNativeVoiceSource(row, source) ? source : undefined;
+}
+
+function isNativeVoiceSource(row: Message, source: Message | undefined): boolean {
+  return Boolean(row.role === "user" && row.callId && row.via === "call" && row.replyToId &&
+    row.sendId === `voice-${row.callId}-${row.replyToId}` && source?.role === "user" &&
+    source.voiceTurn?.callId === row.callId && source.sender?.id === row.sender?.id);
+}
+
 interface LiveHostDeps {
   store: Pick<Store, "activePath" | "appendMessage" | "bot" | "botByThread" | "groupTaskByThread" | "messagesFor" | "messagesTail" | "onChange" | "patchMessage" | "projectBotForTask" | "taskByThread" | "tasks">;
   cfg: AppConfig;
@@ -125,22 +137,12 @@ export function createLiveHost(deps: LiveHostDeps) {
   }
   const liveWiring = liveSessionWiring({ codex: () => localLiveCodex(cfg, deps.localCodex), bot: liveBotFor, history: liveHistoryFor, voiceModels: liveVoiceModelsFor, cloudHome: deps.cloudHome, othersOnLoopback: adminActivityRecording, saveAgent: (agent) => { saveConfig({ live: agent }); Object.assign(cfg, loadConfig()); }, language: appLanguage, fishAgentLanguage: () => cfg.live?.fishAgentLanguage, historyLimits: () => cfg.live });
   const liveExecution = createLiveExecutionReceipts(deps.dataDir);
-  function nativeVoiceSource(threadId: string, row: Message | undefined): Message | undefined {
-    if (!row?.replyToId || row.via !== "call") return;
-    const source = store.activePath(threadId).find((line) => line.id === row.replyToId);
-    return isNativeVoiceSource(row, source) ? source : undefined;
-  }
-  function isNativeVoiceSource(row: Message, source: Message | undefined): boolean {
-    return Boolean(row.role === "user" && row.callId && row.via === "call" && row.replyToId &&
-      row.sendId === `voice-${row.callId}-${row.replyToId}` && source?.role === "user" &&
-      source.voiceTurn?.callId === row.callId && source.sender?.id === row.sender?.id);
-  }
   function nativeRequestAt(capability: TurnScope): { row: Message; source: Message } | undefined {
     const { botId, threadId, generation } = capability;
     const owner = deps.directRequest(threadId);
     if (!owner?.messageId || owner.stopped || !owner.generations.has(generation) || !store.taskByThread(botId, threadId)) return;
     const row = store.activePath(threadId).find((line) => line.id === owner.messageId);
-    const source = nativeVoiceSource(threadId, row);
+    const source = findNativeVoiceSource(store, threadId, row);
     return row && source ? { row, source } : undefined;
   }
   function voiceScheduleScope(capability: TurnScope) {
@@ -169,7 +171,7 @@ export function createLiveHost(deps: LiveHostDeps) {
   function ownLiveRequest(auth: RequestAuth, threadId: string, taskId: string): Message | undefined {
     const row = store.activePath(threadId).find((line) => line.id === taskId);
     const person = auth.kind === "session" ? actorKey(auth) : undefined;
-    return row && row.sender?.id === person && nativeVoiceSource(threadId, row) ? row : undefined;
+    return row && row.sender?.id === person && findNativeVoiceSource(store, threadId, row) ? row : undefined;
   }
   function liveWorkers(auth: RequestAuth, botId: string, threadId: string) {
     const visible = deps.visibleFor(auth);
@@ -455,5 +457,5 @@ export function createLiveHost(deps: LiveHostDeps) {
       return liveSettingsFor(cfg);
     },
   });
-  return { calls: liveCalls, routes, reportLiveWorker, nativeVoiceSource, nativeRequestAt, voiceScheduleScope, recordLiveEffect };
+  return { calls: liveCalls, routes, reportLiveWorker, nativeRequestAt, voiceScheduleScope, recordLiveEffect };
 }

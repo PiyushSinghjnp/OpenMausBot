@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, mkdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -9,7 +9,7 @@ import { createLiveNarrationCheckpoints, narrationCheckpointSchema } from "./liv
 
 const scope = { user: "caller", botId: "bot", threadId: "thread", requestId: "request" };
 let fixture: string;
-beforeEach(() => { fixture = mkdtempSync(join(tmpdir(), "omb-live-action-")); });
+beforeEach(() => { fixture = mkdtempSync(join(realpathSync.native(tmpdir()), "omb-live-action-")); });
 afterEach(() => rmSync(fixture, { recursive: true, force: true }));
 
 it("persists one verified effect through restart and rejects reads under different scope", () => {
