@@ -1,0 +1,116 @@
+name: Prepare fork Windows release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_commit:
+        description: Full SHA of the reviewed main commit with successful CI
+        required: true
+        type: string
+      rollback_commit:
+        description: Previous installed build's full SHA (first fork release only)
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-windows-release
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    if: github.repository == 'PiyushSinghjnp/OpenMausBot' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.actor
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      plan: ${{ steps.review.outputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+      - id: review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
+          ROLLBACK_COMMIT: ${{ inputs.rollback_commit }}
+        run: node scripts/fork-windows-release.mjs plan
+
+  installer:
+    needs: qualify
+    runs-on: windows-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@ff378ebe6b225b0680b81c1ad4498ae0d1d3a5e3 # v6.0.10
+        with:
+          run_install: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+      - name: Verify fork regressions
+        shell: bash
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: bash scripts/test-fork-update.sh
+      - name: Build Windows installer without publishing
+        shell: bash
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: |
+          pnpm package:prepare
+          pnpm build:cua:win
+          pnpm exec electron-builder --config electron-builder.fork.yml --win nsis --x64 --publish never
+      - name: Check packaged resources, browser and embedded server
+        shell: bash
+        run: |
+          resources=release/win-unpacked/resources
+          node scripts/check-module-scopes.mjs "$resources"
+          test -s "$resources/ui/index.html"
+          node scripts/smoke-browser-bundle.mjs --resources "$resources"
+          browser=$(node -p "require('node:path').resolve(process.argv[1])" "$resources/browser-engine")
+          OMB_SMOKE_DIST="$resources/server" node scripts/smoke-packaged-server.mjs --browser-bundle "$browser"
+      - name: Verify staged feed and installer checksums
+        env:
+          FORK_RELEASE_PLAN: ${{ needs.qualify.outputs.plan }}
+        run: node scripts/fork-windows-release.mjs collect
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fork-windows-installer
+          path: fork-release/
+          retention-days: 14
+          if-no-files-found: error
+
+  draft:
+    needs: [qualify, installer]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: fork-windows-installer
+          path: fork-release
+      - name: Create an unpublished draft on the personal fork
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
+          ROLLBACK_COMMIT: ${{ inputs.rollback_commit }}
+          FORK_RELEASE_PLAN: ${{ needs.qualify.outputs.plan }}
+        run: node scripts/fork-windows-release.mjs draft

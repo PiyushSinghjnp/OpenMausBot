@@ -13,6 +13,7 @@ import {
   stagedInstallFile,
 } from "./package-install-command.mjs";
 import { canInstallElevated, installPackageElevated } from "./elevated-install.mjs";
+import { configureForkWindowsUpdates } from "./fork-update-feed.mjs";
 import { releaseSingleInstanceLock } from "./single-instance.mjs";
 import { openBlankTerminal } from "./terminal-launch.mjs";
 import { UPDATE_TEXT } from "./update-errors.mjs";
@@ -238,6 +239,7 @@ export function startUpdater(signals = null, given = null) {
   }
   try {
     ({ autoUpdater } = require("./vendor/electron-updater.cjs"));
+    if (process.platform === "win32") configureForkWindowsUpdates(autoUpdater);
   } catch {
     updaterCoordinator = null;
     setState({ status: "error", message: UPDATE_TEXT.unavailable, messageCode: "unavailable" });

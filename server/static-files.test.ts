@@ -59,4 +59,21 @@ describe("serveStatic", () => {
     expect(updated.body).toBe("app-v2");
     expect(updated.headers.etag).not.toBe(etag);
   });
+
+  it("serves a new phone web app shell after an upgrade with identical file size and timestamps", () => {
+    const bundles = ["old", "new"].map((build) => {
+      const folder = join(dir, build);
+      mkdirSync(folder);
+      const file = join(folder, "index.html");
+      writeFileSync(file, `<script src="/assets/${build}-ab1.js"></script>`);
+      const stamp = new Date("2026-12-08T00:00:00Z");
+      utimesSync(file, stamp, stamp);
+      return folder;
+    });
+    const before = get("/", bundles[0]);
+    const after = get("/", bundles[1], { "if-none-match": String(before.headers.etag) });
+    expect(after.status).toBe(200);
+    expect(after.body).toContain("/assets/new-ab1.js");
+    expect(after.headers.etag).not.toBe(before.headers.etag);
+  });
 });

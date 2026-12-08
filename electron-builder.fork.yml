@@ -1,0 +1,11 @@
+extends: ./electron-builder.yml
+
+win:
+  publish:
+    - provider: generic
+      url: https://github.com/PiyushSinghjnp/OpenMausBot/releases/latest/download/
+      useMultipleRangeRequest: false
+
+nsis:
+  artifactName: OpenMausBot-Piyush-${version}-setup.${ext}
+  deleteAppDataOnUninstall: false

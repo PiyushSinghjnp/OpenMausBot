@@ -1,5 +1,6 @@
 // The desktop bundle served from OMB_STATIC_DIR: content types, cache rules and the SPA fallback.
 import { readFileSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { extname, isAbsolute, join, relative, resolve } from "node:path";
 
@@ -32,6 +33,7 @@ const MAX_CACHE_ENTRIES = 64;
 interface CachedFile {
   readonly data: Buffer;
   readonly mtimeMs: number;
+  readonly ctimeMs: number;
   readonly size: number;
   readonly etag: string;
 }
@@ -47,16 +49,19 @@ function readCachedFile(file: string): { data: Buffer; etag: string } | null {
     return null;
   }
   if (!stat.isFile()) return null;
-  const mtimeMs = Math.trunc(stat.mtimeMs);
-  const etag = `W/"${stat.size.toString(16)}-${mtimeMs.toString(16)}"`;
+  const { mtimeMs, ctimeMs } = stat;
   const hit = fileCache.get(file);
-  if (hit && hit.size === stat.size && hit.mtimeMs === mtimeMs) {
+  if (hit && hit.size === stat.size && hit.mtimeMs === mtimeMs && hit.ctimeMs === ctimeMs) {
     // Refresh LRU order.
     fileCache.delete(file);
     fileCache.set(file, hit);
     return { data: hit.data, etag: hit.etag };
   }
   const data = readFileSync(file);
+  const fingerprint = extname(file) === ".html"
+    ? createHash("sha256").update(data).digest("base64url")
+    : `${stat.size.toString(16)}-${Math.trunc(mtimeMs).toString(16)}`;
+  const etag = `W/"${fingerprint}"`;
   if (data.length <= MAX_CACHED_FILE_BYTES) {
     if (hit) {
       cachedBytes -= hit.data.length;
@@ -69,7 +74,7 @@ function readCachedFile(file: string): { data: Buffer; etag: string } | null {
       cachedBytes -= oldest.data.length;
       fileCache.delete(oldestKey);
     }
-    fileCache.set(file, { data, mtimeMs, size: stat.size, etag });
+    fileCache.set(file, { data, mtimeMs, ctimeMs, size: stat.size, etag });
     cachedBytes += data.length;
   }
   return { data, etag };
