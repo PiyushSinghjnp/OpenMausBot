@@ -20,11 +20,16 @@ class MockContext {
   destination = {};
   sources = new Set<Playback>();
   audioWorklet = { addModule: vi.fn(async (_url: string) => {}) };
+  processor = {
+    onaudioprocess: null as ((event: { inputBuffer: AudioBuffer; outputBuffer: AudioBuffer }) => void) | null,
+    connect: vi.fn(), disconnect: vi.fn(),
+  };
   source = { connect: vi.fn(), disconnect: vi.fn() };
   constructor() { contexts.push(this); }
   async resume() { if (allowPlayback) this.state = "running"; }
   async close() { this.state = "closed"; }
   createMediaStreamSource() { return this.source; }
+  createScriptProcessor() { return this.processor; }
   createBuffer(_channels: number, samples: number, rate: number) {
     return { duration: samples / rate, copyToChannel(_samples: Float32Array, _channel: number) {} };
   }
@@ -75,6 +80,48 @@ afterEach(() => {
 });
 
 describe("native Gemini audio graph", () => {
+  it("uses a microphone granted before provider startup without asking again", async () => {
+    const f = mediaFixture();
+    const audio = browserGeminiAudio();
+    await audio.startMic(vi.fn(), f.stream as unknown as MediaStream);
+    expect(f.getUserMedia).not.toHaveBeenCalled();
+    audio.close();
+    expect(f.track.stop).toHaveBeenCalledExactlyOnceWith();
+  });
+
+  it("reports an unavailable microphone without reading getUserMedia off undefined", async () => {
+    mediaFixture();
+    vi.stubGlobal("navigator", {});
+    const audio = browserGeminiAudio();
+    await expect(audio.startMic(vi.fn())).rejects.toThrow(/secure https address/);
+    audio.close();
+  });
+
+  it.each(["unavailable", "module rejected"])("captures silent-output PCM when AudioWorklet is %s", async (failure) => {
+    const f = mediaFixture();
+    const audio = browserGeminiAudio(24_000, 60, vi.fn());
+    if (failure === "unavailable") Reflect.deleteProperty(f.context(), "audioWorklet");
+    else f.context().audioWorklet.addModule.mockRejectedValueOnce(new Error("Module load denied"));
+    const capture = vi.fn((_pcm: ArrayBuffer) => {});
+    await audio.startMic(capture);
+    const { processor } = f.context();
+    const output = new Float32Array(1920).fill(1);
+    const event = {
+      inputBuffer: { getChannelData: () => new Float32Array(1920).fill(0.5) },
+      outputBuffer: { getChannelData: () => output },
+    } as unknown as AudioProcessingEvent;
+    processor.onaudioprocess?.(event);
+    expect(output.every((sample) => sample === 0)).toBe(true);
+    expect(capture.mock.calls[0]?.[0].byteLength).toBe(1280);
+    audio.setMicEnabled?.(false);
+    processor.onaudioprocess?.(event);
+    expect(capture).toHaveBeenCalledTimes(1);
+    audio.close();
+    expect(processor.onaudioprocess).toBeNull();
+    expect(processor.disconnect).toHaveBeenCalledExactlyOnceWith();
+    expect(f.track.stop).toHaveBeenCalledExactlyOnceWith();
+  });
+
   it("V02 requests processed microphone input, converts 48 kHz to 40 ms PCM and mutes capture independently of playback", async () => {
     const f = mediaFixture();
     const audio = browserGeminiAudio(24_000, 60, vi.fn());
@@ -125,6 +172,17 @@ describe("native Gemini audio graph", () => {
     expect(stillPlaying.stopped).toBe(true);
     expect(stillPlaying.onended).toBeNull();
     expect(audio.idle()).toBe(true);
+    audio.close();
+  });
+
+  it("can discard narration during the playback lead without counting the queued audio as heard", () => {
+    const f = mediaFixture();
+    const audio = browserGeminiAudio(24_000, 60, vi.fn());
+    audio.play(new Int16Array(24_000).fill(1000).buffer, 1.25);
+    f.context().advance(1);
+    expect(audio.playbackPosition?.()).toEqual({ played: 0, speech: 0, queued: 1 });
+    audio.flush();
+    expect(audio.playbackPosition?.()).toEqual({ played: 0, speech: 0, queued: 0 });
     audio.close();
   });
 

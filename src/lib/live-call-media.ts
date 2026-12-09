@@ -8,6 +8,7 @@ import { desktopCapabilitiesNow } from "./desktop";
 import { FishCall, isFishMicDenied, startFishAgentSession, type FishCallHooks, type FishSessionStarter } from "./live-call-fish";
 import { startElevenLabsLiveSession } from "./live-call-elevenlabs";
 import { startGeminiLiveSession } from "./live-call-gemini";
+import { LIVE_MIC_CONSTRAINTS, LiveUnsupportedError, requestLiveMicrophone } from "./live-call-microphone";
 import { callVoice } from "./live-call-voice";
 import { spokenReplyStream } from "./spoken-reply-stream";
 import { listenLiveFrames } from "./live-events";
@@ -68,14 +69,9 @@ const ENDED_NOTICE_MS = 4_000;
 const SERVER_CLOSE_GRACE_MS = 3_000;
 export const MEDIA_CONNECT_TIMEOUT_MS = 20_000;
 
-class LiveUnsupportedError extends Error {}
-
 let audio: HTMLAudioElement | null = null;
 const defaults: LiveMediaDeps = {
-  getUserMedia: (constraints) => {
-    if (!globalThis.navigator?.mediaDevices?.getUserMedia) return Promise.reject(new LiveUnsupportedError(t("call.live.unsupported")));
-    return navigator.mediaDevices.getUserMedia(constraints);
-  },
+  getUserMedia: requestLiveMicrophone,
   createPeer: () => {
     if (typeof RTCPeerConnection === "undefined") throw new LiveUnsupportedError(t("call.live.unsupported"));
     return new RTCPeerConnection();
@@ -214,7 +210,7 @@ export async function startLiveCall(target: { botId: string; threadId: string; p
   startCall(target.botId);
   try {
     if (target.provider === "fish" || target.provider === "gemini" || target.provider === "elevenlabs") return await startFishCall(target, mine);
-    const stream = await deps.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    const stream = await deps.getUserMedia(LIVE_MIC_CONSTRAINTS);
     if (mine !== generation) return void stream.getTracks().forEach((track) => track.stop());
     microphone = stream;
     for (const track of stream.getAudioTracks()) track.enabled = !state.muted;
@@ -303,11 +299,24 @@ export async function startLiveCall(target: { botId: string; threadId: string; p
 /** Fish's SDK, or the Gemini or ElevenLabs session here, opens the microphone and plays the agent; the harness follows the call through
  * the relay. */
 async function startFishCall(target: { botId: string; threadId: string; provider?: LiveProvider }, mine: number): Promise<void> {
+  const capabilities = deps.capabilities();
+  let takeMicrophone: (() => MediaStream) | undefined;
+  if (target.provider === "gemini" && inWebBrowser(capabilities)) {
+    const stream = await deps.getUserMedia(LIVE_MIC_CONSTRAINTS);
+    if (mine !== generation) return void stream.getTracks().forEach((track) => track.stop());
+    microphone = stream;
+    for (const track of stream.getAudioTracks()) track.enabled = !state.muted;
+    takeMicrophone = () => {
+      if (mine !== generation || microphone !== stream) throw new DOMException("Call was cancelled", "AbortError");
+      microphone = null;
+      return stream;
+    };
+  }
   const wish = target.provider === "gemini" ? verbatimWish : null;
   const verbatim = wish ? { verbatim: true } : {};
   const result = await deps.request<{ call: LiveCallState; transport: LiveFishTransport | LiveGeminiTransport | LiveElevenLabsTransport | { type: "webrtc" } }>("/api/live/session", {
     method: "POST",
-    body: JSON.stringify({ botId: target.botId, threadId: target.threadId, client: liveClient(deps.capabilities()), ...verbatim,
+    body: JSON.stringify({ botId: target.botId, threadId: target.threadId, client: liveClient(capabilities), ...verbatim,
       ...(target.provider === "gemini" && !wish ? { nativeGemini: true } : {}) }),
     timeoutMs: 35_000,
   });
@@ -361,7 +370,7 @@ async function startFishCall(target: { botId: string; threadId: string; provider
     },
     now: () => Date.now(),
   };
-  const call = transport.type === "gemini" ? new FishCall(transport, hooks, deps.startGemini)
+  const call = transport.type === "gemini" ? new FishCall(transport, hooks, (options) => deps.startGemini({ ...options, takeMicrophone }))
     : transport.type === "elevenlabs" ? new FishCall(transport, hooks, deps.startElevenLabs) : new FishCall(transport, hooks, deps.startFish);
   fishCall = call;
   if (transport.type === "gemini" && transport.verbatim) {

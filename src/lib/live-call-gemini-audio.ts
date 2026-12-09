@@ -1,5 +1,8 @@
 // The microphone and speaker of a Gemini or ElevenLabs Live call: both take 16 kHz 16-bit PCM; Gemini answers with 24 kHz
 // 16-bit PCM, ElevenLabs at the rate its agent is set up for.
+import { t } from "./i18n";
+import { LiveUnsupportedError, requestLiveMicrophone } from "./live-call-microphone";
+
 const MIC_RATE = 16_000;
 const SPEAKER_RATE = 24_000;
 /** About 100 ms of microphone audio per message. */
@@ -8,11 +11,11 @@ const NATIVE_MIC_CHUNK = MIC_RATE / 25;
 
 export interface GeminiAudio {
   /** Opens the microphone; rejects as getUserMedia does, e.g. with NotAllowedError. */
-  startMic(onChunk: (pcm: ArrayBuffer) => void): Promise<void>;
+  startMic(onChunk: (pcm: ArrayBuffer) => void, microphone?: MediaStream): Promise<void>;
   /** Drops microphone audio not yet sent as a chunk, e.g. what was captured while muted. */
   dropMic(): void;
   setMicEnabled?(on: boolean): void;
-  play(pcm: ArrayBuffer): void | false;
+  play(pcm: ArrayBuffer, leadSeconds?: number): void | false;
   /** Stops what is playing and queued, when the person talks over the agent. */
   flush(): void;
   idle(): boolean;
@@ -118,12 +121,28 @@ function audibleBlocks(samples: Float32Array, rate: number): Uint8Array {
   return audible;
 }
 
+async function microphoneWorklet(context: AudioContext, frameSamples?: number): Promise<AudioWorkletNode | null> {
+  if (!context.audioWorklet?.addModule || typeof AudioWorkletNode !== "function") return null;
+  const url = URL.createObjectURL(new Blob([WORKLET], { type: "application/javascript" }));
+  try {
+    await context.audioWorklet.addModule(url);
+    return context.state === "closed" ? null : new AudioWorkletNode(context, "omb-mic", frameSamples ? { processorOptions: { frameSamples } } : undefined);
+  } catch (error) {
+    if (typeof context.createScriptProcessor !== "function") throw error;
+    return null;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
 export function browserGeminiAudio(speakerRate = SPEAKER_RATE, maxBufferedSeconds = Infinity, playbackBlocked?: (blocked: boolean) => void): GeminiAudio {
+  if (typeof AudioContext !== "function") throw new LiveUnsupportedError(t("call.live.unsupported"));
   let context: AudioContext | null = new AudioContext();
   let stream: MediaStream | null = null;
   let micEnabled = true;
   let source: MediaStreamAudioSourceNode | null = null;
   let node: AudioWorkletNode | null = null;
+  let processor: ScriptProcessorNode | null = null;
   let resampler: MicResampler | null = null;
   let captureEpoch = 0;
   const playing = new Map<AudioBufferSourceNode, ScheduledAudio>();
@@ -168,33 +187,36 @@ export function browserGeminiAudio(speakerRate = SPEAKER_RATE, maxBufferedSecond
   };
   const audio: GeminiAudio = {
     onIdle: null,
-    async startMic(onChunk) {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    async startMic(onChunk, microphone) {
+      stream = microphone ?? await requestLiveMicrophone();
       if (!context) return void stream.getTracks().forEach((track) => track.stop());
-      if (!micEnabled) audio.setMicEnabled?.(false);
-      if (playbackBlocked) resumePlayback();
-      else await context.resume().catch(() => undefined);
-      const url = URL.createObjectURL(new Blob([WORKLET], { type: "application/javascript" }));
-      try {
-        await context.audioWorklet.addModule(url);
-      } finally {
-        URL.revokeObjectURL(url);
-      }
+      if (!micEnabled) for (const track of stream.getAudioTracks()) track.enabled = false;
+      resumePlayback();
+      node = await microphoneWorklet(context, playbackBlocked ? Math.floor(context.sampleRate / 50) : undefined);
       if (!context) return;
       const mic = new MicResampler(context.sampleRate, playbackBlocked ? NATIVE_MIC_CHUNK : MIC_CHUNK);
       resampler = mic;
-      node = new AudioWorkletNode(context, "omb-mic", playbackBlocked
-        ? { processorOptions: { frameSamples: Math.floor(context.sampleRate / 50) } } : undefined);
-      node.port.onmessage = (event: MessageEvent<Float32Array | { samples: Float32Array; epoch: number }>) => {
-        if (!micEnabled) return;
-        if (event.data instanceof Float32Array) mic.push(event.data).forEach(onChunk);
-        else if (event.data.epoch === captureEpoch) mic.push(event.data.samples).forEach(onChunk);
-      };
-      if (captureEpoch) node.port.postMessage(captureEpoch);
       source = context.createMediaStreamSource(stream);
-      source.connect(node);
-      // Pull the capture worklet on WebKit. Its output buffers stay silent.
-      if (playbackBlocked) node.connect(context.destination);
+      if (node) {
+        node.port.onmessage = (event: MessageEvent<Float32Array | { samples: Float32Array; epoch: number }>) => {
+          if (!micEnabled) return;
+          if (event.data instanceof Float32Array) mic.push(event.data).forEach(onChunk);
+          else if (event.data.epoch === captureEpoch) mic.push(event.data.samples).forEach(onChunk);
+        };
+        if (captureEpoch) node.port.postMessage(captureEpoch);
+        source.connect(node);
+        // Pull the capture worklet on WebKit. Its output buffers stay silent.
+        if (playbackBlocked) node.connect(context.destination);
+        return;
+      }
+      if (typeof context.createScriptProcessor !== "function") throw new LiveUnsupportedError(t("call.live.unsupported"));
+      processor = context.createScriptProcessor(1024, 1, 1);
+      processor.onaudioprocess = ({ inputBuffer, outputBuffer }) => {
+        outputBuffer.getChannelData(0).fill(0);
+        if (micEnabled) mic.push(inputBuffer.getChannelData(0)).forEach(onChunk);
+      };
+      source.connect(processor);
+      processor.connect(context.destination);
     },
     dropMic() {
       resampler?.drop();
@@ -206,10 +228,11 @@ export function browserGeminiAudio(speakerRate = SPEAKER_RATE, maxBufferedSecond
       audio.dropMic();
       for (const track of stream?.getAudioTracks() ?? []) track.enabled = on;
     },
-    play(pcm) {
+    play(pcm, leadSeconds = 0) {
       if (!context) return;
       if (playbackBlocked) resumePlayback();
-      if (Math.max(0, nextAt - context.currentTime) + pcm.byteLength / (speakerRate * 2) > maxBufferedSeconds) return false;
+      const start = Math.max(nextAt, context.currentTime + leadSeconds);
+      if (start - context.currentTime + pcm.byteLength / (speakerRate * 2) > maxBufferedSeconds) return false;
       const samples = pcm16ToFloat(pcm);
       if (!samples.length) return;
       const buffer = context.createBuffer(1, samples.length, speakerRate);
@@ -217,10 +240,9 @@ export function browserGeminiAudio(speakerRate = SPEAKER_RATE, maxBufferedSecond
       const source = context.createBufferSource();
       source.buffer = buffer;
       source.connect(context.destination);
-      nextAt = Math.max(nextAt, context.currentTime);
-      const scheduled = { start: nextAt, buffer, audible: playbackBlocked ? audibleBlocks(samples, speakerRate) : null };
+      const scheduled = { start, buffer, audible: playbackBlocked ? audibleBlocks(samples, speakerRate) : null };
       source.start(scheduled.start);
-      nextAt += buffer.duration;
+      nextAt = start + buffer.duration;
       playing.set(source, scheduled);
       source.onended = () => {
         if (!playing.delete(source)) return;
@@ -262,6 +284,11 @@ export function browserGeminiAudio(speakerRate = SPEAKER_RATE, maxBufferedSecond
         node.disconnect();
       }
       node = null;
+      if (processor) {
+        processor.onaudioprocess = null;
+        processor.disconnect();
+        processor = null;
+      }
       source?.disconnect();
       source = null;
       stream?.getTracks().forEach((track) => track.stop());

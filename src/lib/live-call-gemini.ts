@@ -3,19 +3,16 @@ import { LIVE_NARRATION_CHECKPOINT_TOOL, LIVE_TYPED_CONTEXT, LIVE_VOICE_CONTEXT_
 import { t } from "./i18n";
 import type { GeminiAudio } from "./live-call-gemini-audio";
 import { MAX_RECONNECTS, GEMINI_ACTIVITY_STUCK_MS, HEARD_QUIET_MS, HEARD_WAIT_MS, NATIVE_RECONNECTS, NATIVE_SETUP_MS, NATIVE_RENEW_RETRY_MS, STABLE_NATIVE_CONNECTION_MS, NARRATION_BOUNDARY_MS, NARRATION_PROGRESS_MS, MAX_NATIVE_OUTBOX, MAX_NATIVE_TRANSCRIPT, MAX_NATIVE_OUTPUT_TRANSCRIPT, EARS_QUIET_MS } from "./live-call-gemini-protocol";
-import { browserDeps, decodeBase64, detachSocket, goAwayDelay, microphoneInput, NATIVE_PCM, parseMessage, type GeminiSessionDeps, type GeminiSocket, type Outgoing, type ServerMessage, type ToolCall } from "./live-call-gemini-protocol";
+import { audioParts, browserDeps, detachSocket, goAwayDelay, INCOMPLETE_SPEECH, microphoneInput, NARRATION_AUDIO_LEAD_SECONDS, parseMessage, type GeminiSessionDeps, type GeminiSocket, type Outgoing, type ServerMessage, type ToolCall } from "./live-call-gemini-protocol";
 
 export { EARS_QUIET_MS, GEMINI_ACTIVITY_STUCK_MS, decodeBase64, encodeBase64, type GeminiSessionDeps, type GeminiSocket } from "./live-call-gemini-protocol";
 import { LiveNarration } from "./live-call-narration";
-import { PlaybackTranscript, isListeningAcknowledgment, splitPlayedTranscript } from "./live-call-playback-transcript";
+import { PlaybackTranscript, confirmedNarrationPrefix, isListeningAcknowledgment, playback, splitPlayedTranscript, type SpokenResponse } from "./live-call-playback-transcript";
 import type { FishAgentSession, FishSessionOptions, FishSessionStarter } from "./live-call-fish";
 import { GeminiMicrophone } from "./live-call-gemini-mic";
 import { GeminiLiveTools } from "./live-call-gemini-tools";
 
-const INCOMPLETE_SPEECH = /(?:[,\-–—…]|\b(?:and|or|because|if|but|um+|uh+|matlab|lekin|aur)|(?:और|लेकिन|क्योंकि|मतलब))\s*$/iu;
 const WORK_PLAYBACK_QUIET_MS = 450;
-type SpokenResponse = { segmentId: string; text: string };
-const playback = (audio: GeminiAudio | null) => audio?.playbackPosition?.() ?? { played: 0, speech: 0, queued: 0 };
 export function geminiSessionStarter(deps: GeminiSessionDeps = browserDeps): FishSessionStarter<LiveGeminiSession> {
   return (options) => new GeminiLiveSession(options, deps).start();
 }
@@ -133,7 +130,7 @@ class GeminiLiveSession implements FishAgentSession {
           this.audio = this.deps.audio(this.options.native, this.options.native
             ? (blocked) => this.options.callbacks.onNotice?.(blocked ? t("call.live.clickToHear") : null) : undefined);
           this.audio.onIdle = () => this.playbackIdle();
-          await this.audio.startMic((pcm) => this.sendAudio(pcm));
+          await this.audio.startMic((pcm) => this.sendAudio(pcm), this.options.takeMicrophone?.());
         } catch (error) {
           this.shut();
           return reject(error);
@@ -460,28 +457,26 @@ class GeminiLiveSession implements FishAgentSession {
     }
     if (content) {
       const output = content.outputTranscription?.text;
-      if (this.options.native && !this.nativeTurnPlayedAudio && output &&
-          (content.generationComplete || content.turnComplete) && this.narration.isRepeated(this.said + output)) {
+      const prefix = output && !this.nativeRepeated && !this.nativeInterrupted && !content.interrupted
+        ? this.narration.replayPrefix(this.said, output, !!(content.generationComplete || content.turnComplete), this.nativeTurnPlayedAudio) : undefined;
+      if (prefix !== undefined) {
         this.nativeRepeated = true;
+        this.said = prefix;
+        this.audio?.flush();
       }
       const betweenPassages = this.narration.active && !this.narration.generating && !this.nativeUpdateTurn;
       const suppress = this.options.native &&
         (content.interrupted || this.nativeInterrupted || this.nativeRepeated || this.nativeRestoringNarration || betweenPassages);
-      for (const part of suppress ? [] : content.modelTurn?.parts ?? []) {
-        if (!part.inlineData?.data || !part.inlineData.mimeType?.startsWith("audio/")) continue;
-        if (this.options.native && (!NATIVE_PCM.test(part.inlineData.mimeType) || part.inlineData.data.length > 140_000)) continue;
+      for (const pcm of suppress ? [] : audioParts(content, Boolean(this.options.native))) {
         this.clearActivityNotice();
         this.finishHeardUnlessHeld();
         this.turnDone = false;
-        let pcm: ArrayBuffer;
-        try { pcm = decodeBase64(part.inlineData.data); } catch { continue; }
-        if (!pcm.byteLength || pcm.byteLength % 2) continue;
         if (this.options.native) {
           this.nativeTurnOpen = true;
           this.narrationRequest = null;
           this.watchNarration();
         }
-        if (this.audio?.play(pcm) === false && this.options.native) return this.failNativeAudio();
+        if (this.audio?.play(pcm, this.narration.generating ? NARRATION_AUDIO_LEAD_SECONDS : undefined) === false && this.options.native) return this.failNativeAudio();
         if (this.audio) {
           this.nativeTurnPlayedAudio = true;
           if (this.workSpeech) this.workQueuedAudio = true;
@@ -502,9 +497,14 @@ class GeminiLiveSession implements FishAgentSession {
         this.options.callbacks.onAgentResponseDelta({ segmentId: this.options.native ? `a${this.nativeOutput}` : `a${this.segment}`, text: this.said });
       }
       if (this.options.native && content.turnComplete && !content.interrupted && !this.nativeInterrupted) {
-        const repeated = this.nativeRepeated || this.narration.isRepeated(this.said);
-        if (this.narration.generating && !this.narrationDone) this.narrationDone = { text: this.said, repeated };
-        if (this.nativeTurnPlayedAudio && this.said.trim()) this.nativeCompletedSpeech.push(...this.transcriptSegments(this.said));
+        if (this.nativeRepeated) {
+          if (this.interruptNarration(false) < 0.1) this.narration.noteNoProgress();
+          this.publishNativeSpeech();
+          if (this.narration.stalled) this.noticeStalledNarration();
+        } else {
+          if (this.narration.generating && !this.narrationDone) this.narrationDone = { text: this.said, repeated: this.narration.isRepeated(this.said) };
+          if (this.nativeTurnPlayedAudio && this.said.trim()) this.nativeCompletedSpeech.push(...this.transcriptSegments(this.said));
+        }
       }
       if (content.interrupted || content.turnComplete) this.said = "";
       if (content.interrupted) {
@@ -899,8 +899,9 @@ class GeminiLiveSession implements FishAgentSession {
 
   private interruptNarration(awaitingCaller: boolean): number {
     const position = playback(this.audio);
-    const heard = this.narrationTranscript.take(position);
-    const heardSeconds = this.narration.interrupt(position.speech, heard, awaitingCaller);
+    const rendered = this.narrationTranscript.take(position);
+    const heard = this.nativeRepeated ? confirmedNarrationPrefix(rendered, this.said) : rendered;
+    const heardSeconds = this.narration.interrupt(position.speech, heard, awaitingCaller, this.nativeRepeated);
     if (heardSeconds > 0) {
       if (heard) this.nativePlayedSpeech.push(...this.transcriptSegments(heard));
       this.rememberNarration();

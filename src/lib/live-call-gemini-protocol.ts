@@ -95,6 +95,20 @@ export function microphoneInput(pcm: ArrayBuffer) {
   return { realtimeInput: { audio: { mimeType: MIC_MIME, data: encodeBase64(pcm) } } };
 }
 
+export function* audioParts(content: NonNullable<ServerMessage["serverContent"]>, native: boolean): Iterable<ArrayBuffer> {
+  for (const { inlineData } of content.modelTurn?.parts ?? []) {
+    if (!inlineData?.data || !inlineData.mimeType?.startsWith("audio/")) continue;
+    if (native && (!NATIVE_PCM.test(inlineData.mimeType) || inlineData.data.length > 140_000)) continue;
+    let pcm: ArrayBuffer;
+    try { pcm = decodeBase64(inlineData.data); } catch { continue; }
+    if (pcm.byteLength && pcm.byteLength % 2 === 0) yield pcm;
+  }
+}
+
+// Gemini sends audio and transcription separately, with no exact ordering between them.
+export const NARRATION_AUDIO_LEAD_SECONDS = 1.25;
+export const INCOMPLETE_SPEECH = /(?:[,\-–—…]|\b(?:and|or|because|if|but|um+|uh+|matlab|lekin|aur)|(?:और|लेकिन|क्योंकि|मतलब))\s*$/iu;
+
 /** Gemini ends each connection after about 10 minutes; the call goes on over a new one, this many times at most. */
 export const MAX_RECONNECTS = 12;
 /** How long Gemini may stay in ACTIVITY_START with no ACTIVITY_END or reply before we hint to switch Live models. */

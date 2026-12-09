@@ -1,5 +1,16 @@
 export type PlaybackPosition = { played: number; speech: number; queued: number };
 
+export type SpokenResponse = { segmentId: string; text: string };
+
+export function confirmedNarrationPrefix(rendered: string, allowed: string): string {
+  if (allowed.startsWith(rendered)) return rendered;
+  return rendered.startsWith(allowed) ? allowed : "";
+}
+
+export function playback(audio: { playbackPosition?(): PlaybackPosition } | null): PlaybackPosition {
+  return audio?.playbackPosition?.() ?? { played: 0, speech: 0, queued: 0 };
+}
+
 export class PlaybackTranscript {
   private marks: { at: number; text: string }[] = [];
   private heard = "";

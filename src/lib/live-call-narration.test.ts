@@ -59,3 +59,15 @@ it("allocates a new narration ID after a terminal checkpoint survives restart", 
   narration.apply({ action: "stop" }, "Stop completely", 0);
   expect(narration.snapshot()).toMatchObject({ id: 42, checkpointRevision: 2, phase: "cancelled" });
 });
+
+it("allows distinct sections with similar wording while stopping repeated sentences", () => {
+  const narration = new LiveNarration();
+  narration.apply({ action: "start", goal: "until_stopped", topic: "orbits" }, "Explain the orbits", 0);
+  const section = (number: number) => `Section ${number} describes a distinct orbit around the young Sun.`;
+  expect(narration.replayPrefix(section(1), ` ${section(2)} ${section(3)}`, true, true)).toBeUndefined();
+  expect(narration.replayPrefix(section(1), ` ${section(2)} ${section(1)}`, true, true)).toBe(`${section(1)} ${section(2)}`);
+  narration.finishPassage(10, section(1), false);
+  narration.beginPassage(10);
+  expect(narration.replayPrefix("", section(2), true, false)).toBeUndefined();
+  expect(narration.replayPrefix("", section(1), true, false)).toBe("");
+});

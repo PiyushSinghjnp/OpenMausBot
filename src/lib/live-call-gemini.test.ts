@@ -366,6 +366,37 @@ describe("continuous Gemini narration over the native session", () => {
     } finally { await session.end(); }
   });
 
+  it.each([false, true])("cuts a split replay while audio is still queued (same passage: %s)", async (samePassage) => {
+    const t = harness({ native: true });
+    const session = await t.connect();
+    const socket = t.socket();
+    const previous = "Mira stepped carefully through the ruined courtyard and noticed the gardener waving from the stone steps by the well.";
+    const next = "Deep below the observatory, a spring was flooding a tunnel nobody had mapped before.";
+    try {
+      t.audio().passageSeconds = 8;
+      await speak(socket, "Tell the story until I stop it.", "start", { ...startArgs, goal: "until_stopped" });
+      if (samePassage) socket.receive({ serverContent: { ...audio, outputTranscription: { text: previous } } });
+      else passage(socket, 1, "more", previous);
+      t.audio().finish();
+      if (!samePassage) await advance(120);
+
+      socket.receive({ serverContent: { ...audio, outputTranscription: { text: " Mira stepped carefully through the " } } });
+      expect(t.audio().playing).toBe(1);
+      socket.receive({ serverContent: { outputTranscription: { text: "ruined courtyard and noticed the gardener " } } });
+      expect(t.audio().playing).toBe(0);
+      socket.receive({ serverContent: { ...audio, outputTranscription: { text: "waving from the stone steps by the well." } } });
+      expect(t.audio().playing).toBe(0);
+      socket.receive({ serverContent: { generationComplete: true, turnComplete: true } });
+      await advance(120);
+
+      expect(payload(prompts(socket).at(-1)!)).toMatchObject({ lastHeardPassage: previous });
+      passage(socket, 2, "more", next);
+      t.audio().finish();
+      expect(t.audio().heard).toBe(16);
+      expect(t.callbacks.onAgentResponseFinal.mock.calls.flat().map(({ text }) => text)).toEqual([previous, next]);
+    } finally { await session.end(); }
+  });
+
   it("N07 stops an active narration on quota instead of minting more credentials", async () => {
     const renew = vi.fn(async () => SESSION);
     const t = harness({ native: true, renew });
@@ -1314,6 +1345,11 @@ describe("Gemini call audio", () => {
 describe("a Gemini Live call on screen", () => {
   const live = { callId: "c1", botId: "b1", threadId: "t1", client: "web", voice: "agent", startedAt: 5, status: "connecting" } as const;
   const transport: LiveGeminiTransport = { type: "gemini", session: SESSION, relayToken: "relay-token" };
+  const browserMic = () => {
+    const track = { enabled: true, stop: vi.fn() };
+    const stream = { getTracks: () => [track], getAudioTracks: () => [track] } as unknown as MediaStream;
+    return vi.fn(async () => stream);
+  };
 
   beforeEach(() => {
     vi.stubGlobal("window", { ogb: { speechStop: vi.fn(async () => {}) } });
@@ -1328,15 +1364,26 @@ describe("a Gemini Live call on screen", () => {
     });
     const startFish = vi.fn();
     const startGemini = vi.fn(async () => ({ sendUserMessage: vi.fn(), setMicMuted: vi.fn(async () => {}), end: vi.fn(async () => {}) }));
-    const getUserMedia = vi.fn();
+    const getUserMedia = browserMic();
     configureLiveMedia({ request: request as never, startFish: startFish as never, startGemini: startGemini as never, getUserMedia: getUserMedia as never, createPeer: vi.fn() as never });
     await startLiveCall({ botId: "b1", threadId: "t1", provider: "gemini" });
     const [, init] = request.mock.calls.find(([path]) => path === "/api/live/session")! as unknown as [string, RequestInit];
     expect(JSON.parse(String(init.body))).toEqual({ botId: "b1", threadId: "t1", client: "web", nativeGemini: true });
-    expect(getUserMedia).not.toHaveBeenCalled();
+    expect(getUserMedia).toHaveBeenCalledTimes(1);
+    expect(getUserMedia.mock.invocationCallOrder[0]!).toBeLessThan(request.mock.invocationCallOrder[0]!);
     expect(startFish).not.toHaveBeenCalled();
     expect(startGemini).toHaveBeenCalledWith(expect.objectContaining({ sessionToken: SESSION }));
     expect(liveMedia()).toMatchObject({ phase: "starting", callId: "c1", provider: "gemini" });
+  });
+
+  it("requests microphone permission before opening a server call and preserves permission errors", async () => {
+    const request = vi.fn();
+    const startGemini = vi.fn();
+    configureLiveMedia({ request, startGemini, getUserMedia: vi.fn(async () => { throw new DOMException("Denied", "NotAllowedError"); }) });
+    await startLiveCall({ botId: "b1", threadId: "t1", provider: "gemini" });
+    expect(request).not.toHaveBeenCalled();
+    expect(startGemini).not.toHaveBeenCalled();
+    expect(liveMedia()).toMatchObject({ phase: "failed", notice: expect.stringContaining("microphone is blocked") });
   });
 
   it("asks for a verbatim call when wanted, hears only, and says the harness's words in the bot's read-aloud voice", async () => {
@@ -1350,7 +1397,7 @@ describe("a Gemini Live call on screen", () => {
     });
     const startGemini = vi.fn(async () => ({ sendUserMessage: vi.fn(), setMicMuted: vi.fn(async () => {}), end: vi.fn(async () => {}) }));
     const say = vi.spyOn(callVoice, "say").mockImplementation(() => {});
-    configureLiveMedia({ request: request as never, startGemini: startGemini as never, getUserMedia: vi.fn() as never, createPeer: vi.fn() as never });
+    configureLiveMedia({ request: request as never, startGemini: startGemini as never, getUserMedia: browserMic(), createPeer: vi.fn() as never });
     await startLiveCall({ botId: "b1", threadId: "t1", provider: "gemini", verbatim: { voiceId: "Samantha", playbackRate: 1.25 } });
     const [, init] = request.mock.calls.find(([path]) => path === "/api/live/session")! as unknown as [string, RequestInit];
     expect(JSON.parse(String(init.body))).toEqual({ botId: "b1", threadId: "t1", client: "web", verbatim: true });
@@ -1370,7 +1417,7 @@ describe("a Gemini Live call on screen", () => {
       return { commands: [], closed: false };
     });
     const startGemini = vi.fn(async () => ({ sendUserMessage: vi.fn(), setMicMuted: vi.fn(async () => {}), end: vi.fn(async () => {}) }));
-    configureLiveMedia({ request: request as never, startGemini: startGemini as never, getUserMedia: vi.fn() as never, createPeer: vi.fn() as never });
+    configureLiveMedia({ request: request as never, startGemini: startGemini as never, getUserMedia: browserMic(), createPeer: vi.fn() as never });
     await startLiveCall({ botId: "b1", threadId: "t1", provider: "gemini", verbatim: {} });
     expect(startGemini).toHaveBeenCalledWith(expect.not.objectContaining({ earsOnly: true }));
     expect(callVoice.speaksFor("t1")).toBeNull();

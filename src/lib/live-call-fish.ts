@@ -38,6 +38,7 @@ export interface FishSessionOptions<S extends RelaySession = LiveFishSessionToke
   narrationCheckpoint?: LiveNarrationCheckpoint;
   narrationLastId?: number;
   signal?: AbortSignal;
+  takeMicrophone?: () => MediaStream;
   renew?: () => Promise<S>;
   clientTools: Record<string, (params: Record<string, unknown>, context: { callId: string }) => Promise<unknown>>;
   clientToolTimeoutMs: number;
