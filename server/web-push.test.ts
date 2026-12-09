@@ -8,7 +8,8 @@ import { WEB_PUSH_ROUTE } from "../shared/web-push.ts";
 import { requiredScope, type RequestAuth } from "./request-auth.ts";
 import type { RouteContext } from "./routes/table.ts";
 import { removeTempDir } from "./testing/cleanup.ts";
-import { createWebPushRoutes, WebPush } from "./web-push.ts";
+import { createWebPushRoutes } from "./routes/web-push.ts";
+import { WebPush } from "./web-push.ts";
 
 const dirs: string[] = [];
 afterEach(async () => { await Promise.all(dirs.splice(0).map(removeTempDir)); });
@@ -79,10 +80,10 @@ it("accepts paired browser sessions, refuses forged and off-network endpoints, a
   const handler = createWebPushRoutes(push, live);
   const session = { id: "one" } as Extract<RequestAuth, { kind: "session" }>["session"];
   const browser: RequestAuth = { kind: "session", via: "cookie", scopes: ["client"], session };
-  const request = async (method: string, auth: RequestAuth, data?: unknown) => {
+  const request = async (method: string, auth: RequestAuth, data?: unknown, path: string = WEB_PUSH_ROUTE) => {
     const json = vi.fn();
     await handler({
-      path: WEB_PUSH_ROUTE, method, auth, json, readBody: async () => data,
+      path, method, auth, json, readBody: async () => data,
       req: { headers: { "content-type": "application/json" } }, res: { setHeader: vi.fn() },
     } as unknown as RouteContext);
     return json.mock.calls[0]!.slice(1);
@@ -95,6 +96,7 @@ it("accepts paired browser sessions, refuses forged and off-network endpoints, a
   }
   expect((await request("PUT", browser, { ...subscription, session: "two" }))[0]).toBe(400);
   expect(await request("PUT", browser, subscription)).toEqual([200, { ok: true }]);
+  expect(await request("PUT", browser, { ...prefs, active: true }, `${WEB_PUSH_ROUTE}/presence`)).toEqual([200, { ok: true }]);
   const status = await request("GET", browser);
   expect(status).toEqual([200, { publicKey: expect.any(String), registered: true }]);
   expect(JSON.stringify(status)).not.toContain(subscription.endpoint);

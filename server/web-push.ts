@@ -3,17 +3,16 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import webPush from "web-push";
 import { z } from "zod";
-import { WEB_PUSH_ROUTE, type WebPushStatus } from "../shared/web-push.ts";
+import type { WebPushStatus } from "../shared/web-push.ts";
 import { writeFileAtomic } from "./atomic.ts";
 import { phonePushNotification } from "./phone-push.ts";
-import { PASS, type RouteHandler } from "./routes/table.ts";
 
 const MAX_DEVICES = 50;
 const MAX_PER_HOUR = 60;
 const HOUR = 60 * 60_000;
 const FOREGROUND_MS = 60_000;
 const CONTACT = "https://github.com/PiyushSinghjnp/OpenMausBot";
-const preferences = z.object({ finished: z.boolean(), reports: z.boolean(), silent: z.boolean() });
+export const webPushPreferences = z.object({ finished: z.boolean(), reports: z.boolean(), silent: z.boolean() });
 const webPushNotification = z.object({
   kind: z.string(), botId: z.string(), botName: z.string(), threadId: z.string(), routine: z.literal(true).optional(),
 });
@@ -37,15 +36,15 @@ const publicKey = z.string().regex(/^[\w-]{87}$/).refine((key) => {
     return false;
   }
 });
-const registration = preferences.extend({
+export const webPushRegistration = webPushPreferences.extend({
   endpoint: z.string().max(2048).refine(pushEndpoint),
   keys: z.object({ p256dh: publicKey, auth: z.string().regex(/^[\w-]{22}$/) }).strict(),
 }).strict();
 const saved = z.object({
   keys: z.object({ publicKey, privateKey: z.string().regex(/^[\w-]{43}$/) }),
-  devices: z.array(z.object({ session: z.string().min(1).max(128), subscription: registration })).max(MAX_DEVICES),
+  devices: z.array(z.object({ session: z.string().min(1).max(128), subscription: webPushRegistration })).max(MAX_DEVICES),
 });
-type Registration = z.output<typeof registration>;
+type Registration = z.output<typeof webPushRegistration>;
 type Device = z.output<typeof saved>["devices"][number];
 
 export class WebPush {
@@ -97,7 +96,7 @@ export class WebPush {
     return true;
   }
 
-  presence(session: string, { active, ...settings }: z.output<typeof preferences> & { active: boolean }): void {
+  presence(session: string, { active, ...settings }: z.output<typeof webPushPreferences> & { active: boolean }): void {
     const device = this.state?.devices.find((item) => item.session === session);
     if (!device) return;
     if (active) this.foreground.set(session, this.now());
@@ -149,35 +148,4 @@ export class WebPush {
       }
     }));
   }
-}
-
-export function createWebPushRoutes(push: WebPush, live: (session: string) => boolean): RouteHandler {
-  return async ({ path, method, auth, req, res, json, readBody }) => {
-    if (path !== WEB_PUSH_ROUTE && path !== `${WEB_PUSH_ROUTE}/presence`) return PASS;
-    res.setHeader("Cache-Control", "no-store");
-    if (auth.kind !== "session" || auth.via !== "cookie" || !auth.scopes.includes("client")) {
-      return json(res, 403, { error: "Pair this browser to enable Web Push" });
-    }
-    const id = auth.session.id;
-    if (!live(id)) return json(res, 401, { error: "Session expired" });
-    if (path === WEB_PUSH_ROUTE && method === "GET") return json(res, 200, push.status(id));
-    if (path === WEB_PUSH_ROUTE && method === "DELETE") {
-      push.forget(id);
-      return json(res, 200, { ok: true });
-    }
-    if (method !== "PUT") return json(res, 405, { error: "Method not allowed" });
-    if (!/^application\/json\b/i.test(String(req.headers["content-type"] ?? ""))) return json(res, 415, { error: "JSON required" });
-    const body = await readBody(req, 4096);
-    if (!live(id)) return json(res, 401, { error: "Session expired" });
-    if (path !== WEB_PUSH_ROUTE) {
-      const parsed = preferences.extend({ active: z.boolean() }).strict().safeParse(body);
-      if (!parsed.success) return json(res, 400, { error: "Invalid presence" });
-      push.presence(id, parsed.data);
-      return json(res, 200, { ok: true });
-    }
-    const parsed = registration.safeParse(body);
-    if (!parsed.success) return json(res, 400, { error: "Invalid Web Push subscription" });
-    if (!push.register(id, parsed.data)) return json(res, 409, { error: "Web Push subscription unavailable" });
-    return json(res, 200, { ok: true });
-  };
 }
