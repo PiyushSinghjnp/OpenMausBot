@@ -53,10 +53,14 @@ export function showNotification(
     ...(notificationSoundsEnabled() ? {} : { silent: true }),
   };
   const shownByPage = () => {
-    new Notification(title, options).onclick = () => {
-      window.focus();
-      onOpen({ botId: frame.botId, threadId: frame.threadId });
-    };
+    try {
+      new Notification(title, options).onclick = () => {
+        window.focus();
+        onOpen({ botId: frame.botId, threadId: frame.threadId });
+      };
+    } catch {
+      // iOS permits notifications from the service worker, but the page constructor throws.
+    }
   };
   const desktop = window.ogb?.desktopNotifications;
   if (!desktop) return shownByPage();

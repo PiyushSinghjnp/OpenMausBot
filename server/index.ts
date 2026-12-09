@@ -103,6 +103,7 @@ import { createPhones } from "./host/phones.ts";
 import { NOT_THE_OWNER } from "./phones/owner.ts";
 import { PHONE_INTERNAL_MCP_PATH } from "./phones/rpc.ts";
 import { isLongPollPath, phoneKey } from "./routes/phones.ts"; import { createPhoneActivityRoutes, createPhonePresenceRoutes, createPhonePushRoutes } from "./routes/phone-push.ts"; import { PhoneActivity } from "./phone-activity.ts"; import { PhonePush, PhonePushAccessSource, phonePushEnabled } from "./phone-push.ts"; import { DEFAULT_COMPANION_CONTROL_PLANE_URL } from "../electron/companion-account-service.mjs"; import { TUNNEL_CREDENTIALS_FILE } from "./tunnel.ts";
+import { createWebPushRoutes, WebPush } from "./web-push.ts";
 import { createDataRoutes } from "./data/routes.ts";
 import { DataSheetRegistry } from "./data/sheet.ts";
 import { DataFailure } from "./data/types.ts";
@@ -682,6 +683,10 @@ const sessions = new SessionRegistry({
   },
   portalMembership: hostedWorkspaceConfiguration()?.portalMembership === true, recheckMs: 1_000,
 }); onConfigSaved(() => sessions.membershipChanged());
+const browserPush = new WebPush(DATA_DIR, (id) => sessions.isLive(id));
+sessions.onSessionRevoked((id) => {
+  try { browserPush.forget(id); } catch { console.error("Web Push subscription could not be removed"); }
+});
 const deviceLinks = new DeviceLinks(); const sharedComputers = new SharedComputers(id => sessions.isLive(id), new LentComputers(join(DATA_DIR, "lent-computers.json")), deviceLinks, lentCopies); sharedComputers.wokeAt = () => cloudPowerNow()?.sleptUntil() ?? null; let startedFromSleep = false;
 // A Cloud home's secrets come over the launcher's pipe, never this process's environment.
 const CLOUD_SECRETS = BOOT_CLOUD_SECRETS;
@@ -4688,6 +4693,10 @@ function broadcast(payload: Record<string, unknown>, options: { adminOnly?: bool
   const clientJson = clientPayload === null ? null : clientPayload === payload ? json : numberedJson(clientPayload, seq);
   const event = { seq, kind, json, clientJson, payload, person: options.person, frames: options.frames };
   replayBuffer.push(event); if (kind === "notify") phonePush.offer({ notification: payload.notification, seq }, (key) => pushReaches(key, payload, options)); if (kind === "notify" || kind === "bot" || kind === "runtime") phoneActivity.offer(payload, (key) => pushReaches(key, payload, options));
+  if (kind === "notify") {
+    void browserPush.offer(payload.notification, (session) => pushReaches(`session:${session}`, payload, options))
+      .catch(() => console.error("Web Push delivery failed"));
+  }
   const ownGroups: OwnGroupFrames | undefined = kind === "group" && sseClients.size > 1 ? new Map() : undefined;
   const projected = ownGroups && new Map<Record<string, unknown>, string>();
   const id = `${STREAM_ID}:${seq}`;
@@ -12285,6 +12294,7 @@ const { calls: liveCalls, routes: liveRoutes, reportLiveWorker: emitLiveWorkerUp
 });
 sessions.onSessionRevoked((sessionId) => liveCalls.sessionRevoked(sessionId)); sessions.onSessionRevoked((sessionId) => { phonePush.forget(`session:${sessionId}`); phoneActivity.forget(`session:${sessionId}`); }); ROUTES.push(createPhonePushRoutes({ push: phonePush, live: (auth) => auth.kind === "loopback" || sessions.isLive(auth.session.id) }), createPhoneActivityRoutes({ push: phonePush, activity: phoneActivity, live: (auth) => auth.kind === "loopback" || sessions.isLive(auth.session.id) }), createPhonePresenceRoutes({ live: (auth) => auth.kind === "loopback" || sessions.isLive(auth.session.id), away: (key, away) => { for (const client of sseClients) if (client.pushKey === key) client.away = away; } }));
 reportLiveRuntimeChange = (threadId) => liveCalls.runtimeChanged(threadId); reportLiveWorker = emitLiveWorkerUpdate;
+ROUTES.push(createWebPushRoutes(browserPush, (id) => sessions.isLive(id)));
 finishLiveDocument = finishVoiceDocumentForAssignment;
 ROUTES.push(createDataRoutes({
   bot: (id) => store.bot(id),

@@ -26,5 +26,13 @@ screen says so. To use it away from home, give the computer an HTTPS address
 **Anywhere** through an end-to-end encrypted relay (start the server with
 `openmausbot serve --relay`).
 
-Your server must be running and reachable. This web app does not add offline
-chat, push notifications or native phone computer control.
+For background alerts, open the Home Screen web app on iOS 16.4 or later,
+pair it with your workspace, and go to **Settings → Notifications**. Under
+**Background alerts**, choose **Enable alerts** and allow the iOS prompt.
+A tap opens the conversation that generated the alert. Use **Disable alerts**
+in the same row to remove that browser's subscription. Background alerts use
+the browser's push service and carry a summary title and conversation ID.
+The conversation remains on your workspace server.
+
+Your server must stay running to send alerts. Chat and call features need a
+live connection to that server. The web app has no native phone computer control.

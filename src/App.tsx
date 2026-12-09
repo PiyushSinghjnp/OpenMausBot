@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, Loader2, Menu } from "lucide-react";
-import { CLOUD_LINK_SETTINGS, openBot, StoreProvider } from "@/state/store";
+import { CLOUD_LINK_SETTINGS, openBot, openThread, StoreProvider } from "@/state/store";
+import { useWebPushForeground, webPushThread } from "@/lib/web-push";
 import { useStoreRef } from "@/state/store-ref";
 import { sameFields, useStoreSelector } from "@/state/store-select";
 import { nextShortcutBot, shortcutBots, shownBotIds } from "@/lib/sidebar-shortcut-order";
@@ -148,6 +149,19 @@ function Shell({ viewer }: { viewer: WelcomeViewer | null }) {
   // A Switch AI pick lands once its stopped turn's chat is idle, wherever the person is by then.
   useAiSwitchKeeper({ bots, dispatch });
   const showThreads = useShowThreads();
+  useWebPushForeground(connected);
+  useEffect(() => {
+    if (!hydrated || !connected) return;
+    const open = () => {
+      const target = webPushThread(window.location.hash);
+      if (!target) return;
+      history.replaceState(history.state, "", window.location.pathname + window.location.search);
+      openThread(dispatch, target, store.state(), showThreads);
+    };
+    open();
+    window.addEventListener("hashchange", open);
+    return () => window.removeEventListener("hashchange", open);
+  }, [connected, dispatch, hydrated, showThreads, store]);
   const { capabilities } = useDesktopCapabilities();
   const captionChrome = useCaptionChrome();
   const unreadCount =

@@ -21,7 +21,9 @@ test browser if necessary. It checks Chrome's parsed manifest and installability
 errors, portrait and landscape safe areas, touch text that avoids automatic
 focus zoom with an aligned mention mirror, a real composer send and reload
 without duplicate messages, and the absence of a service worker or offline
-cache. Screenshots and browser results are saved beside the fixture server log.
+cache in an ordinary browser tab. The installed HTTPS web app registers a
+push-only worker when its notification settings are opened. Screenshots and
+browser results are saved beside the fixture server log.
 `OMB_WEB_APP_BUILD` can select an already-built UI directory. Neither the user's
 browser profile nor live OpenMausBot data is used.
 
@@ -40,6 +42,9 @@ device qualification:
   keyboard open. Confirm that the composer and Send remain reachable.
 - Disconnect and reconnect to the running fixture server; verify the existing
   connection status and recovery rather than expecting offline chat.
+- In the installed web app, enable background alerts from Settings, approve
+  the system prompt, then lock the phone with a fixture task in progress.
+  Tap its completion alert and confirm it opens that task's conversation.
 - Remove only the test installation and disposable workspace afterward.
 
 Record browser and OS versions and whether each check used a simulator or a

@@ -18,12 +18,14 @@ import {
 } from "@/lib/notification-status";
 import { requestNotificationPermission } from "@/lib/notify";
 import { SettingRow, Switch } from "./SettingsPrimitives";
+import { WebPushSettingsRow } from "./WebPushSettingsRow";
 
 /** `advanced` adds the finer switches: scheduled reports and the feed. */
 export function NotificationRows({ simple = false, advanced = false }: { simple?: boolean; advanced?: boolean }) {
   return (
     <>
       <NotificationStatusRow />
+      <WebPushSettingsRow />
       <DeviceNotificationsRow simple={simple} besideStatus />
       {advanced && <ReportNotificationsRow simple={simple} />}
       <NotificationSoundsRow simple={simple} />
